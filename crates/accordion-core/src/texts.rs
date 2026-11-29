@@ -74,6 +74,18 @@ static MIGRATIONS: &[Migration] = &[
         WHERE i.name LIKE '%.htm' OR i.name LIKE '%.html' OR i.name LIKE '%.xhtml');
 ",
     },
+    Migration {
+        version: 3,
+        name: "Read Docs documents' page numbers again",
+        sql: "
+    -- A Docs document's page numbers and counts were read as the stand-in
+    -- each holds in the file. Now they're left out.
+    DELETE FROM texts WHERE hash IN (
+        SELECT v.blob FROM storage_versions v
+        JOIN storage_items i ON i.id = v.item_id
+        WHERE i.name LIKE '%.htm' OR i.name LIKE '%.html' OR i.name LIKE '%.xhtml');
+",
+    },
 ];
 
 const INDEX_OWNER: &str = "index";

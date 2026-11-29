@@ -7,6 +7,11 @@
 //! shows it: the text of its elements, a line for each block, without
 //! scripts, styles, or the page's title.
 //!
+//! A Docs document's headers and footers are read as lines of their own:
+//! search finds every one, and a thumbnail shows those of the first page,
+//! as Docs' cards do. Its page numbers and counts are left out, since the
+//! file holds only a stand-in for each.
+//!
 //! Only html5ever's tokenizer runs, which is memory-safe Rust and builds no
 //! tree, so it reads untrusted pages in the server as plain text is read.
 
@@ -71,6 +76,7 @@ pub(crate) fn read(
             out: RefCell::new(Out::new(max_text, max_lines)),
             hidden: RefCell::new(None),
             template: Cell::new(0),
+            field: Cell::new(0),
         },
         TokenizerOpts::default(),
     );
@@ -141,7 +147,12 @@ impl Page {
     /// text, which apps draw with their own styles, so it follows their
     /// light or dark look.
     pub(crate) fn thumbnail(&self) -> Vec<u8> {
-        let lines: Vec<Value> = self.lines.iter().map(Line::json).collect();
+        let lines: Vec<Value> = self
+            .lines
+            .iter()
+            .filter(|line| !line.other_page)
+            .map(Line::json)
+            .collect();
         serde_json::to_vec(&json!({ "version": PAGE_VERSION, "lines": lines }))
             .expect("JSON values always write")
     }
@@ -174,6 +185,9 @@ struct Line {
     quote: bool,
     /// The text: a row's cells, or a single cell.
     cells: Vec<Vec<Run>>,
+    /// Whether it's in a Docs header or footer that isn't the first
+    /// page's, which search finds but thumbnails don't show.
+    other_page: bool,
 }
 
 impl Line {
@@ -287,6 +301,9 @@ struct Sink {
     hidden: RefCell<Option<String>>,
     /// How many `<template>` elements are open, whose contents aren't shown.
     template: Cell<usize>,
+    /// How many `<span>` elements are open in a Docs page number or count,
+    /// whose stand-in text is left out.
+    field: Cell<usize>,
 }
 
 impl TokenSink for Sink {
@@ -299,7 +316,9 @@ impl TokenSink for Sink {
         match token {
             Token::TagToken(tag) => return self.tag(&tag),
             Token::CharacterTokens(text)
-                if self.hidden.borrow().is_none() && self.template.get() == 0 =>
+                if self.hidden.borrow().is_none()
+                    && self.template.get() == 0
+                    && self.field.get() == 0 =>
             {
                 self.out.borrow_mut().push(&text);
             }
@@ -355,7 +374,34 @@ impl Sink {
         if self.template.get() > 0 {
             return TokenSinkResult::Continue;
         }
+        if name == "span" && !tag.self_closing {
+            let open = self.field.get();
+            if open > 0 {
+                self.field.set(if start { open + 1 } else { open - 1 });
+            } else if start && attribute(tag, "data-field").is_some() {
+                self.field.set(1);
+            }
+        }
         let mut out = self.out.borrow_mut();
+        match (name, start) {
+            ("main", true) => {
+                out.different_first = attribute(tag, "data-first-page") == Some("different");
+            }
+            ("header" | "footer", true) => {
+                if let Some(part) = attribute(tag, "data-part") {
+                    out.block();
+                    // As Docs shows the first page: its own header and
+                    // footer when it has them, else every page's.
+                    let first = part.starts_with("first-");
+                    out.other_page = first != out.different_first;
+                }
+            }
+            ("header" | "footer", false) => {
+                out.block();
+                out.other_page = false;
+            }
+            _ => {}
+        }
         // A link only looks like one with an address.
         let styled = name != "a" || !start || attribute(tag, "href").is_some();
         if let Some(index) = STYLES
@@ -492,6 +538,11 @@ struct Out {
     row: bool,
     /// How many elements giving each of [`STYLES`] are open.
     styles: [usize; STYLES.len()],
+    /// Whether the page is a Docs document whose first page has a header
+    /// and footer of its own.
+    different_first: bool,
+    /// Whether the text is in a Docs header or footer of other pages.
+    other_page: bool,
 }
 
 impl Out {
@@ -556,6 +607,7 @@ impl Out {
         let mut line = Line {
             cells: vec![Vec::new()],
             quote: self.quote > 0,
+            other_page: self.other_page,
             ..Line::default()
         };
         line.kind = match (self.pre, self.heading, self.mark.take()) {
@@ -826,6 +878,51 @@ mod tests {
                     {"kind": "code", "runs": [{"text": "x = 1"}]},
                 ]
             })
+        );
+    }
+
+    #[test]
+    fn reads_a_documents_headers_and_footers() {
+        let page = |first: &str| {
+            format!(
+                "<!DOCTYPE html>\n<html><body><main{first}>\n\
+                <header data-part=\"first-header\">\n<p>Cover</p>\n</header>\n\
+                <header data-part=\"header\">\n<p>Report <span data-field=\"page\"><span style=\"color:#f00\">#</span></span></p>\n</header>\n\
+                <h1>Results</h1>\n<p>All good.</p>\n\
+                <footer data-part=\"footer\">\n<p>Page <strong><span data-field=\"page\">#</span></strong> of <span data-field=\"pages\">#</span></p>\n</footer>\n\
+                <footer data-part=\"first-footer\">\n<p>Draft</p>\n</footer>\n</main></body></html>"
+            )
+        };
+        let shown = |page: &str| {
+            let page = super::read(page.as_bytes(), u64::MAX, usize::MAX, usize::MAX).unwrap();
+            let json: Value = serde_json::from_slice(&page.thumbnail()).unwrap();
+            json["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|line| {
+                    line["runs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|run| run["text"].as_str().unwrap())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // Search finds every header and footer, without the stand-ins.
+        let same = page("");
+        assert_eq!(
+            read(&same),
+            "Cover\nReport\nResults\nAll good.\nPage of\nDraft"
+        );
+        // A thumbnail shows the first page's.
+        assert_eq!(shown(&same), ["Report", "Results", "All good.", "Page of"]);
+        let different = page(" data-first-page=\"different\"");
+        assert_eq!(read(&different), read(&same));
+        assert_eq!(
+            shown(&different),
+            ["Cover", "Results", "All good.", "Draft"]
         );
     }
 

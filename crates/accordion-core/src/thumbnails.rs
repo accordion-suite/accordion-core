@@ -228,6 +228,19 @@ static MIGRATIONS: &[Migration] = &[
         WHERE i.name LIKE '%.htm' OR i.name LIKE '%.html' OR i.name LIKE '%.xhtml');
 ",
     },
+    Migration {
+        version: 8,
+        name: "Show Docs documents' first-page headers and footers",
+        sql: "
+    -- A Docs document's thumbnail showed every header and footer, and its
+    -- page numbers as their stand-ins. Now it shows the first page's
+    -- header and footer, without page numbers.
+    DELETE FROM thumbnails WHERE hash IN (
+        SELECT v.blob FROM storage_versions v
+        JOIN storage_items i ON i.id = v.item_id
+        WHERE i.name LIKE '%.htm' OR i.name LIKE '%.html' OR i.name LIKE '%.xhtml');
+",
+    },
 ];
 
 /// The version of what makes thumbnails. Raise it when it can make

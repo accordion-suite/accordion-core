@@ -130,11 +130,6 @@ pub(crate) struct Page {
 }
 
 impl Page {
-    /// A page with no lines.
-    pub(crate) fn empty() -> Self {
-        Self { lines: Vec::new() }
-    }
-
     /// The page as plain text, a line for each line, with list items'
     /// bullets and numbers and checklists' boxes.
     pub(crate) fn text(&self) -> String {

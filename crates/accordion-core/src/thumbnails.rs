@@ -855,6 +855,16 @@ impl VideoConversion {
     }
 }
 
+/// The page thumbnail of the HTML page `contents`, as a file's would be,
+/// for a page that isn't a file, such as one of Docs' templates. It's the
+/// JSON that [`ThumbnailKind::Page`] files hold.
+pub fn page_thumbnail(contents: &[u8]) -> Vec<u8> {
+    // Reading from memory can't fail.
+    html::read(contents, MAX_FILE, HEAD, TEXT_LINES)
+        .map(|page| page.thumbnail())
+        .unwrap_or_else(|_| html::Page::empty().thumbnail())
+}
+
 /// How many cores the server has.
 pub fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
@@ -6761,5 +6771,17 @@ mod tests {
         assert!(!kept.contains('\r'));
         // The byte order mark goes, and so does a character cut off at the end.
         assert_eq!(text(b"\xef\xbb\xbfCaf\xc3"), b"Caf");
+    }
+
+    #[test]
+    fn a_page_thats_not_a_file_gets_a_page_thumbnail() {
+        let json =
+            page_thumbnail(b"<!DOCTYPE html><title>Hidden</title><h1>Trip plan</h1><p>Day one</p>");
+        let page: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(page["version"], html::PAGE_VERSION);
+        let lines = page["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["kind"], "heading");
+        assert!(!String::from_utf8_lossy(&json).contains("Hidden"));
     }
 }

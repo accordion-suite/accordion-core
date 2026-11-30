@@ -11,6 +11,12 @@ ignore = [
     # and yrs 0.28.1 is the newest release (November 2026). Drop this when
     # yrs moves off it.
     "RUSTSEC-2026-0215",
+    # curve25519-dalek 4.1.3 can multiply wrongly in its AVX-512 backend,
+    # which version 4 builds only with nightly Rust. Accordion builds with
+    # stable Rust, and x25519, which WireGuard uses through gotatun, isn't
+    # affected either way. x25519-dalek 2.0.1 still needs version 4. Drop
+    # this when it moves to curve25519-dalek 5.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]

@@ -220,3 +220,44 @@ async fn waits_for_an_account_thats_starting() {
     .await;
     assert_eq!(status, "HTTP/1.1 403 Forbidden");
 }
+
+#[tokio::test]
+async fn ends_connections_when_the_client_is_replaced() {
+    let (port, cert) = server().await;
+    let origin = format!("https://localhost:{port}");
+    let client = || {
+        Client::with_reach(
+            &origin,
+            None,
+            Reach {
+                trust: vec![cert.clone()],
+                ..Reach::default()
+            },
+        )
+        .unwrap()
+    };
+    let proxy = Proxy::start().unwrap();
+    proxy.serve("setup", client());
+    let (status, mut stream) = ask(
+        &proxy,
+        &format!("CONNECT localhost:{port} HTTP/1.1\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, "HTTP/1.1 200 Connection established");
+
+    // The app has its own key now, so the setup's connections end, and
+    // the browser connects again through the account's client.
+    proxy.forget("setup");
+    proxy.serve("home", client());
+    let mut byte = [0; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+        .await
+        .expect("the connection ended");
+    assert!(matches!(read, Ok(0) | Err(_)));
+    let (status, _) = ask(
+        &proxy,
+        &format!("CONNECT localhost:{port} HTTP/1.1\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, "HTTP/1.1 200 Connection established");
+}

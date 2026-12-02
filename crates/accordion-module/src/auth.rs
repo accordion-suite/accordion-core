@@ -119,7 +119,9 @@ fn ask_for_app_password() -> Response {
     response
 }
 
-fn token_from(headers: &HeaderMap) -> Option<&str> {
+/// The session token a request carries, as a bearer token or in the
+/// session cookie.
+pub fn token_from(headers: &HeaderMap) -> Option<&str> {
     if let Some(value) = headers.get(AUTHORIZATION) {
         return value.to_str().ok()?.strip_prefix("Bearer ");
     }

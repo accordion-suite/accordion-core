@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::add::Added;
+use crate::add::{Added, BrowserSetup};
 use crate::client::{Client, Error, Reach};
 use crate::tunnel;
 
@@ -38,6 +38,8 @@ pub struct Pending {
     redirect_uri: String,
     verifier: String,
     state: String,
+    /// The secret of the setup this sign-in finishes, if any.
+    setup: Option<String>,
     /// The address to open in the browser.
     pub url: String,
 }
@@ -128,8 +130,47 @@ impl Pending {
             redirect_uri,
             verifier,
             state,
+            setup: None,
             url,
         })
+    }
+
+    /// Starts signing in with a setup an admin made for this computer
+    /// (decision 25). The app reaches the server directly or through the
+    /// setup's temporary tunnel, and so should the browser, through
+    /// [`client`](Self::client) and the app's proxy. The browser opens at
+    /// the welcome page if the setup carries a link to set a first
+    /// password, which goes on to the sign-in page after.
+    pub async fn for_setup(
+        client_id: &'static str,
+        setup: &BrowserSetup,
+        device_name: &str,
+        reach: Reach,
+    ) -> Result<Self, Error> {
+        let reach = Reach {
+            tunnel: setup.tunnel.clone(),
+            ..reach
+        };
+        let mut pending = Self::start_as(client_id, &setup.server, device_name, reach).await?;
+        pending.setup = Some(setup.secret.clone());
+        if let Some(welcome) = &setup.welcome {
+            let origin = pending.client.origin();
+            let authorize = pending.url.strip_prefix(origin).unwrap_or(&pending.url);
+            // The link's secret goes after `#`, which browsers never send to
+            // the server.
+            pending.url = format!(
+                "{origin}/welcome?next={}#{}",
+                encode(authorize),
+                encode(welcome)
+            );
+        }
+        Ok(pending)
+    }
+
+    /// The client this sign-in reaches the server with, which the browser
+    /// can share through the app's proxy.
+    pub fn client(&self) -> &Client {
+        &self.client
     }
 
     /// Waits for the browser to come back, then trades its code for a
@@ -152,6 +193,7 @@ impl Pending {
                 &self.redirect_uri,
                 &self.verifier,
                 Some(&public_key),
+                self.setup.as_deref(),
             )
             .await;
         self.done(&mut browser, exchanged.as_ref().err().map(|_| "failed"))

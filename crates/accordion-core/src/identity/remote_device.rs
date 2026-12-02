@@ -19,7 +19,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use accordion_types::{RemoteDeviceId, SessionId, UserId};
+use accordion_types::{DeviceSetupId, RemoteDeviceId, SessionId, UserId};
 use rusqlite::{OptionalExtension, Row, Transaction};
 
 use super::session::clean_device_name;
@@ -73,8 +73,11 @@ pub struct TunnelPeer {
     pub public_key: [u8; 32],
     /// The last part of its address in the tunnel's /24.
     pub host: u8,
-    /// A code's temporary key, which may only redeem the code.
+    /// A code's or a setup's temporary key, which may only redeem the
+    /// code, or sign in and approve an app.
     pub temporary: bool,
+    /// The setup a temporary key belongs to, and whose it is.
+    pub setup: Option<(DeviceSetupId, UserId)>,
 }
 
 /// What a new device's setup says.
@@ -199,19 +202,26 @@ impl Identity {
     }
 
     /// The keys the tunnel lets in: every device and app of accounts that
-    /// aren't turned off, and the temporary keys of codes that still work.
+    /// aren't turned off, and the temporary keys of codes and setups that
+    /// still work.
     pub async fn tunnel_peers(&self) -> Result<Vec<TunnelPeer>, Error> {
         self.db
             .read(move |conn| {
                 conn.prepare(concat!(
-                    "SELECT d.public_key, d.host, 0
+                    "SELECT d.public_key, d.host, 0, NULL, NULL
                      FROM identity_remote_devices d JOIN identity_users u ON u.id = d.user_id
                      WHERE u.turned_off_at IS NULL
                      UNION ALL
-                     SELECT c.tunnel_key, c.tunnel_host, 1
+                     SELECT c.tunnel_key, c.tunnel_host, 1, NULL, NULL
                      FROM identity_app_codes c JOIN identity_users u ON u.id = c.user_id
                      WHERE u.turned_off_at IS NULL AND c.tunnel_key IS NOT NULL
                        AND c.expires_at > ",
+                    sql_now!(),
+                    " UNION ALL
+                     SELECT s.tunnel_key, s.tunnel_host, 1, s.id, s.user_id
+                     FROM identity_device_setups s JOIN identity_users u ON u.id = s.user_id
+                     WHERE u.turned_off_at IS NULL AND s.tunnel_key IS NOT NULL
+                       AND s.expires_at > ",
                     sql_now!()
                 ))?
                 .query_map([], |row| {
@@ -226,6 +236,12 @@ impl Identity {
                         })?,
                         host: row.get(1)?,
                         temporary: row.get(2)?,
+                        setup: match (row.get(3)?, row.get(4)?) {
+                            (Some(setup), Some(user)) => {
+                                Some((DeviceSetupId::from_uuid(setup), UserId::from_uuid(user)))
+                            }
+                            _ => None,
+                        },
                     })
                 })?
                 .collect()
@@ -441,6 +457,10 @@ pub(super) fn free_host(tx: &Transaction<'_>) -> rusqlite::Result<Option<u8>> {
          SELECT tunnel_host FROM identity_app_codes
          WHERE tunnel_host IS NOT NULL AND expires_at > ",
         sql_now!(),
+        " UNION
+         SELECT tunnel_host FROM identity_device_setups
+         WHERE tunnel_host IS NOT NULL AND expires_at > ",
+        sql_now!(),
         " ORDER BY 1"
     ))?;
     let taken: Vec<u8> = taken
@@ -449,14 +469,19 @@ pub(super) fn free_host(tx: &Transaction<'_>) -> rusqlite::Result<Option<u8>> {
     Ok((FIRST_HOST..=LAST_HOST).find(|host| taken.binary_search(host).is_err()))
 }
 
-/// The highest address in the tunnel that nobody has, for a code's
-/// temporary key. Devices and apps take addresses from the bottom, so the
-/// app a code adds never takes the address its temporary key just had.
+/// The highest address in the tunnel that nobody has, for a code's or a
+/// setup's temporary key. Devices and apps take addresses from the bottom,
+/// so the app a code adds never takes the address its temporary key just
+/// had.
 pub(super) fn free_temporary_host(tx: &Transaction<'_>) -> rusqlite::Result<Option<u8>> {
     let mut taken = tx.prepare(concat!(
         "SELECT host FROM identity_remote_devices
          UNION
          SELECT tunnel_host FROM identity_app_codes
+         WHERE tunnel_host IS NOT NULL AND expires_at > ",
+        sql_now!(),
+        " UNION
+         SELECT tunnel_host FROM identity_device_setups
          WHERE tunnel_host IS NOT NULL AND expires_at > ",
         sql_now!(),
         " ORDER BY 1"
@@ -696,6 +721,7 @@ mod tests {
             public_key: [7; 32],
             host: 3,
             temporary: false,
+            setup: None,
         }));
 
         // Registering again keeps the address. The same key changes nothing
@@ -769,6 +795,7 @@ mod tests {
                 public_key: [9; 32],
                 host: 254,
                 temporary: true,
+                setup: None,
             }]
         );
         // Devices take addresses from the bottom.

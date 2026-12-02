@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
 use crate::Client;
 
@@ -73,6 +73,11 @@ struct Account {
     /// The account's own client, so connections share its route and its
     /// tunnel. `None` while the account is starting.
     client: Option<Client>,
+    /// Dropped when the account's client is replaced or forgotten, which
+    /// ends the connections it carries. A browser then connects again
+    /// through the new client, such as the app's own tunnel after a
+    /// setup's temporary one.
+    ended: watch::Sender<()>,
 }
 
 impl Proxy {
@@ -159,13 +164,15 @@ impl Proxy {
             host: String::new(),
             port: 0,
             client: None,
+            ended: watch::Sender::new(()),
         });
         entry.host = host.to_ascii_lowercase();
         entry.port = uri.port_u16().unwrap_or(443);
     }
 
     /// Carries connections for an account through its own client, which
-    /// shares its route and tunnel with the account's syncing.
+    /// shares its route and tunnel with the account's syncing. Connections
+    /// carried through a client it replaces end.
     pub fn serve(&self, account: &str, client: Client) {
         if !client.is_https() || !valid_host(client.host()) {
             self.forget(account);
@@ -177,12 +184,14 @@ impl Proxy {
                 host: client.host().to_ascii_lowercase(),
                 port: client.port(),
                 client: Some(client),
+                ended: watch::Sender::new(()),
             },
         );
         self.shared.changed.notify_waiters();
     }
 
-    /// Stops carrying connections for an account.
+    /// Stops carrying connections for an account, and ends the ones it's
+    /// carrying.
     pub fn forget(&self, account: &str) {
         self.shared.accounts().remove(account);
         self.shared.changed.notify_waiters();
@@ -338,7 +347,7 @@ async fn handle(
             }
         }
         Request::Connect { host, port } => {
-            let Some(client) = client_for(shared, &host, port).await else {
+            let Some((client, ended)) = client_for(shared, &host, port).await else {
                 return reply(&mut stream, "403 Forbidden", "text/plain", "").await;
             };
             let mut server = match client.open_stream().await {
@@ -352,7 +361,7 @@ async fn handle(
             if !rest.is_empty() {
                 server.write_all(&rest).await?;
             }
-            carry(stream, server).await
+            carry(stream, server, ended).await
         }
         // A plain address for a server, such as one typed without
         // `https://`, goes to its HTTPS address.
@@ -464,7 +473,11 @@ fn listed(shared: &Shared, host: &str) -> bool {
 /// The client for a server's name and port, waiting a while for an account
 /// that's still starting. `None` for anything that isn't one of the app's
 /// servers.
-async fn client_for(shared: &Shared, host: &str, port: u16) -> Option<Client> {
+async fn client_for(
+    shared: &Shared,
+    host: &str,
+    port: u16,
+) -> Option<(Client, watch::Receiver<()>)> {
     let wait = async {
         loop {
             let changed = shared.changed.notified();
@@ -477,8 +490,11 @@ async fn client_for(shared: &Shared, host: &str, port: u16) -> Option<Client> {
                     .filter(|account| account.host == host && account.port == port)
                     .peekable();
                 matching.peek()?;
-                if let Some(client) = matching.find_map(|account| account.client.clone()) {
-                    return Some(client);
+                if let Some(found) = matching.find_map(|account| {
+                    let client = account.client.clone()?;
+                    Some((client, account.ended.subscribe()))
+                }) {
+                    return Some(found);
                 }
             }
             changed.await;
@@ -490,14 +506,18 @@ async fn client_for(shared: &Shared, host: &str, port: u16) -> Option<Client> {
         .flatten()
 }
 
-/// Carries bytes both ways until either side closes.
+/// Carries bytes both ways until either side closes, or the client it
+/// came through is replaced or forgotten.
 async fn carry(
     mut browser: impl AsyncRead + AsyncWrite + Unpin,
     mut server: impl AsyncRead + AsyncWrite + Unpin,
+    mut ended: watch::Receiver<()>,
 ) -> io::Result<()> {
-    tokio::io::copy_bidirectional(&mut browser, &mut server)
-        .await
-        .map(|_| ())
+    tokio::select! {
+        carried = tokio::io::copy_bidirectional(&mut browser, &mut server) => carried.map(|_| ()),
+        // Only an error says the sender is gone.
+        () = async { while ended.changed().await.is_ok() {} } => Ok(()),
+    }
 }
 
 async fn reply(stream: &mut TcpStream, status: &str, kind: &str, body: &str) -> io::Result<()> {

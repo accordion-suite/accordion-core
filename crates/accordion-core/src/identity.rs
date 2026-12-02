@@ -5,6 +5,7 @@
 
 mod app_code;
 mod app_password;
+mod device_setup;
 pub mod limits;
 mod members;
 mod oauth;
@@ -14,6 +15,7 @@ mod session;
 
 pub use app_code::{AppCode, MadeAppCode};
 pub use app_password::{AppPassword, AppPasswordSecret, AppPasswordUse, UsingAppPassword};
+pub use device_setup::{DeviceSetup, MadeDeviceSetup, SetupSecret, SetupUse};
 pub use limits::SignInFrom;
 pub use members::{AppPasswords, LinkPurpose, LinkToken, Member, PasswordLink};
 pub use oauth::{AppRequest, AuthorizationCode, is_challenge};
@@ -202,6 +204,34 @@ static MIGRATIONS: &[Migration] = &[
             code_challenge TEXT NOT NULL,
             device_name TEXT NOT NULL,
             expires_at TEXT NOT NULL
+        ) STRICT, WITHOUT ROWID;
+    ",
+    },
+    Migration {
+        version: 9,
+        name: "Create setups for someone else's computer",
+        sql: "
+        -- Setups an admin made for someone else's computer (decision 25),
+        -- at most one waiting for each person. Each works once, for 7 days.
+        CREATE TABLE identity_device_setups (
+            id BLOB PRIMARY KEY,
+            user_id BLOB NOT NULL UNIQUE REFERENCES identity_users (id) ON DELETE CASCADE,
+            made_by BLOB REFERENCES identity_users (id) ON DELETE SET NULL,
+            -- SHA-256 of the setup's secret. The secret itself is never
+            -- stored.
+            secret_hash BLOB NOT NULL UNIQUE CHECK (length(secret_hash) = 32),
+            -- Whether it carries a link to set a first password.
+            welcome INTEGER NOT NULL CHECK (welcome IN (0, 1)),
+            -- Its temporary tunnel key, which reaches only signing in,
+            -- the welcome page, and approving an app, and its address in
+            -- the tunnel's /24.
+            tunnel_key BLOB CHECK (tunnel_key IS NULL OR length(tunnel_key) = 32),
+            tunnel_host INTEGER CHECK (tunnel_host IS NULL OR tunnel_host BETWEEN 2 AND 254),
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            -- When its app signed in. Its key works a minute longer, so the
+            -- answer gets back.
+            used_at TEXT
         ) STRICT, WITHOUT ROWID;
     ",
     },

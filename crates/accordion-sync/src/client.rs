@@ -348,7 +348,8 @@ impl Client {
     /// Trades a code from signing in through the browser, and the secret
     /// its challenge came from, for a session token (RFC 6749 and 7636).
     /// With `tunnel_key`, the server registers that public key for the new
-    /// session too.
+    /// session too. With `setup`, the secret of a setup an admin made for
+    /// this computer (decision 25), the sign-in finishes that setup.
     pub async fn exchange_code(
         &self,
         client_id: &str,
@@ -356,6 +357,7 @@ impl Client {
         redirect_uri: &str,
         verifier: &str,
         tunnel_key: Option<&str>,
+        setup: Option<&str>,
     ) -> Result<SignedIn, Error> {
         let mut form = format!(
             "grant_type=authorization_code&client_id={}&code={}&redirect_uri={}&code_verifier={}",
@@ -366,6 +368,9 @@ impl Client {
         );
         if let Some(key) = tunnel_key {
             form.push_str(&format!("&tunnel_key={}", form_encode(key)));
+        }
+        if let Some(setup) = setup {
+            form.push_str(&format!("&setup={}", form_encode(setup)));
         }
         let reply = self
             .send_bytes(

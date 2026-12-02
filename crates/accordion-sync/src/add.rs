@@ -28,12 +28,7 @@ impl CodeSetup {
     /// Reads a setup such as `accordion:add?server=…&code=…`, or `None` if
     /// `text` isn't one.
     pub fn parse(text: &str) -> Option<Self> {
-        let query = text.trim().strip_prefix("accordion:add?")?;
-        let mut fields = std::collections::HashMap::new();
-        for pair in query.split('&') {
-            let (name, value) = pair.split_once('=')?;
-            fields.insert(name, decode(value)?);
-        }
+        let mut fields = fields(text)?;
         let mut take = |name: &str| fields.remove(name).filter(|value| !value.is_empty());
         let address: Ipv4Addr = take("address")?.parse().ok()?;
         let gateway: Ipv4Addr = take("gateway")?.parse().ok()?;
@@ -51,6 +46,66 @@ impl CodeSetup {
         tunnel::public_key(&setup.tunnel.private_key)?;
         Some(setup)
     }
+}
+
+/// What a setup an admin made for someone else's computer says (decision
+/// 25): the server, the setup's secret, a link to set a first password if
+/// the person has none yet, and, on a server with remote access, a
+/// temporary tunnel. The app signs in through the browser with it, so the
+/// person signs in as themselves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserSetup {
+    /// The server's address, such as `https://ourhome.dedyn.io`.
+    pub server: String,
+    /// The setup's secret, which the app sends with its sign-in.
+    pub secret: String,
+    /// The secret of the link to set a first password.
+    pub welcome: Option<String>,
+    /// The setup's temporary tunnel, which reaches only signing in, the
+    /// welcome page, and approving the app.
+    pub tunnel: Option<TunnelSetup>,
+}
+
+impl BrowserSetup {
+    /// Reads a setup such as `accordion:add?server=…&setup=…`, or `None` if
+    /// `text` isn't one.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut fields = fields(text)?;
+        let mut take = |name: &str| fields.remove(name).filter(|value| !value.is_empty());
+        let server = take("server")?;
+        let secret = take("setup")?;
+        let welcome = take("welcome");
+        let tunnel = match take("key") {
+            None => None,
+            Some(private_key) => {
+                tunnel::public_key(&private_key)?;
+                Some(TunnelSetup {
+                    private_key,
+                    server_key: take("peer")?,
+                    endpoint: take("endpoint")?,
+                    address: take("address")?.parse().ok()?,
+                    gateway: take("gateway")?.parse().ok()?,
+                })
+            }
+        };
+        Some(Self {
+            server,
+            secret,
+            welcome,
+            tunnel,
+        })
+    }
+}
+
+/// The fields of a setup's address, decoded.
+fn fields(text: &str) -> Option<std::collections::HashMap<&str, String>> {
+    let query = text.trim().strip_prefix("accordion:add?")?;
+    let mut fields = std::collections::HashMap::new();
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=')?;
+        fields.insert(name, decode(value)?);
+    }
+    Some(fields)
 }
 
 /// Undoes percent-encoding.
@@ -101,6 +156,13 @@ pub async fn add(
                 )));
             }
             (setup.server, setup.code, Some(setup.tunnel))
+        }
+        None if BrowserSetup::parse(typed).is_some() => {
+            return Err(Error::Refused(
+                "That setup signs you in through the browser, which Accordion's app for Windows \
+                 does. Ask your admin for a code from Apps and devices instead."
+                    .into(),
+            ));
         }
         None if typed.trim().starts_with("accordion:") => {
             return Err(Error::Refused(
@@ -164,8 +226,36 @@ mod tests {
         assert_eq!(setup.tunnel.address, Ipv4Addr::new(10, 42, 7, 254));
         assert_eq!(setup.tunnel.gateway, Ipv4Addr::new(10, 42, 7, 1));
 
+        assert!(BrowserSetup::parse(&text).is_none());
         assert!(CodeSetup::parse("abcd efgh ijkl").is_none());
         assert!(CodeSetup::parse(&text[..text.len() - 20]).is_none());
         assert!(CodeSetup::parse(&text.replace("&code=abcdefghijkl", "")).is_none());
+    }
+
+    #[test]
+    fn reads_a_setup_made_for_someone_else() {
+        let (key, _) = tunnel::new_key();
+        let text = format!(
+            "accordion:add?server=https://ourhome.dedyn.io&setup=abcdefghijklmnop\
+             &welcome=w_abc%2Bdef&key={}&peer=xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg%3D\
+             &endpoint=k3x9q2wm7f.ourhome.dedyn.io:51820&address=10.42.7.254&gateway=10.42.7.1",
+            key.replace('+', "%2B").replace('=', "%3D")
+        );
+        let setup = BrowserSetup::parse(&text).unwrap();
+        assert_eq!(setup.server, "https://ourhome.dedyn.io");
+        assert_eq!(setup.secret, "abcdefghijklmnop");
+        assert_eq!(setup.welcome.as_deref(), Some("w_abc+def"));
+        let tunnel = setup.tunnel.unwrap();
+        assert_eq!(tunnel.private_key, key);
+        assert_eq!(tunnel.address, Ipv4Addr::new(10, 42, 7, 254));
+        assert!(CodeSetup::parse(&text).is_none());
+
+        // Without remote access or a welcome link.
+        let setup = BrowserSetup::parse("accordion:add?server=https://ourhome.dedyn.io&setup=abcd")
+            .unwrap();
+        assert_eq!(setup.welcome, None);
+        assert_eq!(setup.tunnel, None);
+        // A tunnel that's cut short isn't a setup.
+        assert!(BrowserSetup::parse(&text.replace("&gateway=10.42.7.1", "")).is_none());
     }
 }

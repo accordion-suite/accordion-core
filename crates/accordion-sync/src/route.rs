@@ -12,10 +12,10 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper::Uri;
 use hyper_util::client::legacy::connect::{Connected, Connection};
@@ -36,6 +36,10 @@ const HEAD_START: Duration = Duration::from_millis(300);
 /// tunnel whose handshake doesn't finish in this time is started again
 /// next time, in case home's address changed.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a way that passed the TLS check is used, unchecked, for
+/// connections their caller secures itself, such as a browser's.
+const CHECKED_FOR: Duration = Duration::from_secs(30);
 
 /// A way to the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +85,8 @@ pub(crate) struct Route {
     running: tokio::sync::Mutex<Option<Arc<Tunnel>>>,
     /// The way that worked last.
     last: AtomicU8,
+    /// When a way last passed the TLS check.
+    checked_at: Mutex<Option<Instant>>,
     /// Only this way, for tests and for trying the tunnel at home.
     only: Option<Via>,
 }
@@ -105,6 +111,7 @@ impl Route {
             tunnel,
             running: tokio::sync::Mutex::new(None),
             last: AtomicU8::new(0),
+            checked_at: Mutex::new(None),
             only,
         }
     }
@@ -117,6 +124,61 @@ impl Route {
     /// Whether the account has a tunnel to try.
     pub(crate) fn has_tunnel(&self) -> bool {
         self.tunnel.is_some()
+    }
+
+    /// The server's name and port.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// A connection for its caller to secure, such as a browser's. It goes
+    /// the way that last passed the TLS check for the server's name, and
+    /// checks again first if that was a while ago, so it never reaches a
+    /// different device at the server's home address on someone else's
+    /// network.
+    pub(crate) async fn open(&self) -> io::Result<Inner> {
+        let fresh = self
+            .checked_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|at| at.elapsed() < CHECKED_FOR);
+        if fresh
+            && let Some(via) = self.last()
+            && let Ok(inner) = self.open_one(via).await
+        {
+            return Ok(inner);
+        }
+        drop(self.connect().await?);
+        self.open_one(self.last().unwrap_or(Via::Direct)).await
+    }
+
+    /// Connects one way, before TLS.
+    async fn open_one(&self, via: Via) -> io::Result<Inner> {
+        let open = async {
+            match via {
+                Via::Direct => {
+                    let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+                    tcp.set_nodelay(true)?;
+                    Ok(Inner::Tcp(tcp))
+                }
+                Via::Tunnel => {
+                    let tunnel = self.tunnel().await?;
+                    Ok(Inner::Tunnel(tunnel.connect(self.port).await?))
+                }
+            }
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, open)
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{via:?} didn't answer"),
+                ))
+            })
     }
 
     async fn connect(&self) -> io::Result<Stream> {
@@ -154,20 +216,7 @@ impl Route {
 
     /// Connects one way, and finishes the TLS handshake.
     async fn attempt(&self, via: Via) -> io::Result<Stream> {
-        let attempt = async {
-            match via {
-                Via::Direct => {
-                    let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
-                    tcp.set_nodelay(true)?;
-                    self.secure(Inner::Tcp(tcp)).await
-                }
-                Via::Tunnel => {
-                    let tunnel = self.tunnel().await?;
-                    let stream = tunnel.connect(self.port).await?;
-                    self.secure(Inner::Tunnel(stream)).await
-                }
-            }
-        };
+        let attempt = async { self.secure(self.open_one(via).await?).await };
         let result = tokio::time::timeout(CONNECT_TIMEOUT, attempt)
             .await
             .unwrap_or_else(|_| {
@@ -177,7 +226,13 @@ impl Route {
                 ))
             });
         match &result {
-            Ok(_) => self.last.store(via.to_u8(), Ordering::Relaxed),
+            Ok(_) => {
+                self.last.store(via.to_u8(), Ordering::Relaxed);
+                *self
+                    .checked_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            }
             // Start the tunnel again next time, in case home moved.
             Err(_) if via == Via::Tunnel => *self.running.lock().await = None,
             Err(_) => {}
@@ -339,5 +394,37 @@ impl AsyncWrite for Stream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         either!(self, inner => inner.poll_shutdown(cx))
+    }
+}
+
+/// A connection to the server for its caller to secure, such as a
+/// browser's through the app's proxy (decision 25).
+pub struct ServerStream(pub(crate) Inner);
+
+impl AsyncRead for ServerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ServerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
     }
 }

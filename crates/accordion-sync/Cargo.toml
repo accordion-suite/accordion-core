@@ -44,4 +44,6 @@ tower-service = "0.3.3"
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+# The same version and features as accordion-core's tests.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile = "3.27.0"

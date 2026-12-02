@@ -270,6 +270,29 @@ impl Client {
         self.route.last()
     }
 
+    /// The server's name, such as `ourhome.dedyn.io`, and its port.
+    pub fn host(&self) -> &str {
+        self.route.host()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.route.port()
+    }
+
+    /// Whether the server is reached over HTTPS, as every server is except
+    /// a development server on this computer.
+    pub fn is_https(&self) -> bool {
+        self.origin.starts_with("https://")
+    }
+
+    /// A connection to the server for its caller to secure, such as a
+    /// browser's through the app's proxy (decision 25). It goes the way
+    /// that last passed the TLS check for the server's name, so it reaches
+    /// the server, not a device at its home address on another network.
+    pub async fn open_stream(&self) -> std::io::Result<crate::route::ServerStream> {
+        self.route.open().await.map(crate::route::ServerStream)
+    }
+
     /// Whether the client has a tunnel for away from home.
     pub fn has_tunnel(&self) -> bool {
         self.route.has_tunnel()

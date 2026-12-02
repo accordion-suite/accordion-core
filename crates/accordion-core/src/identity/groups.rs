@@ -22,7 +22,49 @@ use crate::events::{Action, Actor, NewEvent};
 pub const MAX_GROUP_NAME_LEN: usize = 50;
 
 /// The roles **Everyone** includes: every account but guests.
-const EVERYONE_ROLES: &str = "('owner', 'admin', 'user')";
+macro_rules! everyone_roles {
+    () => {
+        "('owner', 'admin', 'user')"
+    };
+}
+const EVERYONE_ROLES: &str = everyone_roles!();
+
+/// Every group's members, as `(group_id, user_id)` rows, with
+/// **Everyone**'s worked out from roles, for storage's queries.
+pub(crate) const MEMBERSHIPS: &str = concat!(
+    "SELECT group_id, user_id FROM identity_group_members
+     UNION ALL
+     SELECT g.id, u.id FROM identity_groups g JOIN identity_users u
+     ON g.everyone = 1 AND u.role IN ",
+    everyone_roles!()
+);
+
+/// The groups the person in SQL parameter `param` (such as `?2`) is in, as
+/// a list of group IDs for `IN (...)`.
+pub(crate) fn groups_of_sql(param: &str) -> String {
+    format!(
+        "SELECT group_id FROM identity_group_members WHERE user_id = {param}
+         UNION ALL
+         SELECT id FROM identity_groups WHERE everyone = 1 AND EXISTS (
+             SELECT 1 FROM identity_users WHERE id = {param} AND role IN {EVERYONE_ROLES})"
+    )
+}
+
+/// A change to who's in a group, for [`GroupHook`].
+pub(crate) struct GroupChange<'a> {
+    pub group: GroupId,
+    pub joined: &'a [UserId],
+    pub left: &'a [UserId],
+    /// Whether the group is about to be deleted. Its members are still in
+    /// it, and are in `left` too.
+    pub deleting: bool,
+}
+
+/// Told inside the transaction that changes who's in a group, or deletes
+/// one, so storage can change what the group's shares reach and tell
+/// people's devices. Storage sets it when it opens, so identity on its own,
+/// as in its tests, has none.
+pub(crate) type GroupHook = fn(&Transaction<'_>, Actor, &GroupChange<'_>) -> rusqlite::Result<()>;
 
 /// A group and who's in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,15 +164,18 @@ impl Identity {
     pub async fn set_group_members(&self, id: GroupId, members: &[UserId]) -> Result<Group, Error> {
         let members: BTreeSet<UserId> = members.iter().copied().collect();
         let actor = self.actor;
+        let hook = self.group_hook.get().copied();
         self.db
             .write(move |tx| {
                 let group = changeable(tx, id)?;
                 let before: BTreeSet<UserId> = group.members.iter().copied().collect();
-                for &user in members.difference(&before) {
+                let joined: Vec<UserId> = members.difference(&before).copied().collect();
+                let left: Vec<UserId> = before.difference(&members).copied().collect();
+                for &user in &joined {
                     check_can_join(tx, user)?;
                     join(tx, actor, id, &group.name, user)?;
                 }
-                for &user in before.difference(&members) {
+                for &user in &left {
                     tx.execute(
                         "DELETE FROM identity_group_members WHERE group_id = ?1 AND user_id = ?2",
                         (id.as_uuid(), user.as_uuid()),
@@ -143,6 +188,15 @@ impl Identity {
                             .details(serde_json::json!({ "group": id, "name": group.name })),
                     )?;
                 }
+                if let Some(hook) = hook {
+                    let change = GroupChange {
+                        group: id,
+                        joined: &joined,
+                        left: &left,
+                        deleting: false,
+                    };
+                    hook(tx, actor, &change)?;
+                }
                 read_group(tx, id)?.ok_or(Error::GroupNotFound)
             })
             .await
@@ -152,9 +206,19 @@ impl Identity {
     /// given.
     pub async fn delete_group(&self, id: GroupId) -> Result<(), Error> {
         let actor = self.actor;
+        let hook = self.group_hook.get().copied();
         self.db
             .write(move |tx| {
                 let group = changeable(tx, id)?;
+                if let Some(hook) = hook {
+                    let change = GroupChange {
+                        group: id,
+                        joined: &[],
+                        left: &group.members,
+                        deleting: true,
+                    };
+                    hook(tx, actor, &change)?;
+                }
                 tx.execute("DELETE FROM identity_groups WHERE id = ?1", [id.as_uuid()])?;
                 record(
                     tx,
@@ -287,6 +351,26 @@ fn all_groups(conn: &Connection) -> Result<Vec<Group>, Error> {
         };
     }
     Ok(groups)
+}
+
+/// Who's in a group, in no particular order. None for a group that doesn't
+/// exist.
+pub(crate) fn members_of(conn: &Connection, id: GroupId) -> rusqlite::Result<Vec<UserId>> {
+    conn.prepare_cached(&format!(
+        "SELECT user_id FROM ({MEMBERSHIPS}) WHERE group_id = ?1"
+    ))?
+    .query_map([id.as_uuid()], |row| Ok(UserId::from_uuid(row.get(0)?)))?
+    .collect()
+}
+
+/// A group's name, or `None` if there's no such group.
+pub(crate) fn name_of(conn: &Connection, id: GroupId) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT name FROM identity_groups WHERE id = ?1",
+        [id.as_uuid()],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 pub(crate) fn groups_of(conn: &Connection, user: UserId) -> Result<Vec<GroupId>, Error> {

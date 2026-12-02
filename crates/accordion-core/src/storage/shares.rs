@@ -8,17 +8,24 @@
 //! quota, and what they delete goes to the owner's trash.
 //!
 //! Only the owner sees an item in the trash. To everyone else, it's gone.
+//!
+//! A group receives a share the same way a person does (decision 35). Its
+//! shares are in a table of their own, and reach whoever is in the group at
+//! the time, so joining or leaving changes access on the next request.
 
-use accordion_types::{ItemId, UserId};
+use accordion_types::{GroupId, ItemId, UserId};
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use super::{
-    Error, FOUND_SELECT, Found, Item, SHARED_SELECT, Storage, found_from_row, item, item_from_row,
-    location, tops,
+    Error, FOUND_SELECT, Found, GROUP_SHARED_SELECT, Item, SHARED_SELECT, Storage, changes,
+    found_from_row, item, item_from_row, location, tops,
 };
+use crate::db;
 use crate::events::{self, Action, Actor, NewEvent};
+use crate::identity::{self, GroupChange, MEMBERSHIPS, groups_of_sql};
+use crate::live::{self, Hint};
 use crate::sql_now;
 
 /// What a share lets someone do.
@@ -89,11 +96,29 @@ pub struct Share {
     pub created_at: String,
 }
 
+/// One group's access to one item. Whoever is in the group has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupShare {
+    pub item: ItemId,
+    pub group: GroupId,
+    pub level: ShareLevel,
+    /// Who shared it. The account may since have been deleted.
+    pub shared_by: UserId,
+    pub created_at: String,
+}
+
 /// An item shared with someone, with the share.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shared {
     pub item: Item,
+    /// The share on the item itself, as the person has it. When it's shared
+    /// with them more than once, such as directly and through a group, the
+    /// level is the highest of those, and the rest is the share to them
+    /// directly if there is one, else the newest.
     pub share: Share,
+    /// The group it reached them through, or `None` when it's shared with
+    /// them directly.
+    pub group: Option<GroupId>,
 }
 
 /// One of an owner's items that they shared, with where it is and who has
@@ -103,18 +128,32 @@ pub struct SharedOut {
     pub found: Found,
     /// Everyone it's shared with directly, in the order they were added.
     pub shares: Vec<Share>,
+    /// The groups it's shared with, in the order they were added.
+    pub groups: Vec<GroupShare>,
 }
 
-/// A record of sharing, changing, or removing someone's access, for the
-/// audit log.
+/// What stopping sharing an item with everyone removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unshared {
+    pub people: Vec<Share>,
+    pub groups: Vec<GroupShare>,
+}
+
+/// A record of sharing, changing, or removing someone's or a group's
+/// access, for the audit log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareEvent {
     pub at: String,
     pub item: ItemId,
-    pub user: UserId,
+    /// The person it's about, or `None` when it's about a group.
+    pub user: Option<UserId>,
+    /// The group it's about, or `None` when it's about a person.
+    pub group: Option<GroupId>,
     /// `None` when their access was removed.
     pub level: Option<ShareLevel>,
-    pub by: UserId,
+    /// Who did it, or `None` for the server, such as when a group's shares
+    /// went with it.
+    pub by: Option<UserId>,
 }
 
 impl Storage {
@@ -205,25 +244,139 @@ impl Storage {
             .await
     }
 
-    /// Stops sharing an item with everyone it's shared with directly, and
-    /// returns the shares it removed.
-    pub async fn unshare_all(&self, id: ItemId, by: UserId) -> Result<Vec<Share>, Error> {
+    /// Stops sharing an item with everyone and every group it's shared with
+    /// directly, and returns the shares it removed.
+    pub async fn unshare_all(&self, id: ItemId, by: UserId) -> Result<Unshared, Error> {
         let actor = self.sharer(by);
         self.inner
             .db
             .write(move |tx| {
                 let item = item(tx, id)?.ok_or(Error::NotFound)?;
-                let removed = tx
+                let people = tx
                     .prepare(
                         "DELETE FROM storage_shares WHERE item_id = ?1
                          RETURNING item_id, user_id, level, shared_by, created_at",
                     )?
                     .query_map([id.as_uuid()], |row| share_from_row(row, 0))?
                     .collect::<Result<Vec<_>, _>>()?;
-                for share in &removed {
+                for share in &people {
                     record(tx, actor, &item, share.user, Action::Unshared, None)?;
                 }
-                Ok(removed)
+                let groups = tx
+                    .prepare(
+                        "DELETE FROM storage_group_shares WHERE item_id = ?1
+                         RETURNING item_id, group_id, level, shared_by, created_at",
+                    )?
+                    .query_map([id.as_uuid()], |row| group_share_from_row(row, 0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for share in &groups {
+                    record_group(tx, actor, &item, share.group, Action::Unshared, None)?;
+                }
+                Ok(Unshared { people, groups })
+            })
+            .await
+    }
+
+    /// Gives everyone in `group` access to an item and everything inside
+    /// it, or changes the access the group has. The caller checks that `by`
+    /// may share it.
+    pub async fn share_with_group(
+        &self,
+        id: ItemId,
+        group: GroupId,
+        level: ShareLevel,
+        by: UserId,
+    ) -> Result<GroupShare, Error> {
+        let actor = self.sharer(by);
+        self.inner
+            .db
+            .write(move |tx| {
+                if identity::name_of(tx, group)?.is_none() {
+                    return Err(identity::Error::GroupNotFound.into());
+                }
+                let item = item(tx, id)?.ok_or(Error::NotFound)?;
+                if item.parent.is_none() {
+                    return Err(Error::ShareTopFolder);
+                }
+                if !location(tx, id)?.visible {
+                    return Err(Error::InTrash);
+                }
+                let before = group_share(tx, id, group)?;
+                if before.as_ref().is_some_and(|share| share.level == level) {
+                    return Ok(before.expect("checked above"));
+                }
+                tx.execute(
+                    concat!(
+                        "INSERT INTO storage_group_shares
+                         (item_id, group_id, level, shared_by, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ",
+                        sql_now!(),
+                        ") ON CONFLICT (item_id, group_id) DO UPDATE SET level = excluded.level"
+                    ),
+                    (id.as_uuid(), group.as_uuid(), level.as_str(), by.as_uuid()),
+                )?;
+                let action = if before.is_some() {
+                    Action::ShareChanged
+                } else {
+                    Action::Shared
+                };
+                record_group(tx, actor, &item, group, action, Some(level))?;
+                group_share(tx, id, group)?.ok_or(Error::NotFound)
+            })
+            .await
+    }
+
+    /// Takes away the access a share on this item gave `group`. Its members
+    /// may still reach it another way.
+    pub async fn unshare_group(&self, id: ItemId, group: GroupId, by: UserId) -> Result<(), Error> {
+        let actor = self.sharer(by);
+        self.inner
+            .db
+            .write(move |tx| {
+                let removed = tx.execute(
+                    "DELETE FROM storage_group_shares WHERE item_id = ?1 AND group_id = ?2",
+                    (id.as_uuid(), group.as_uuid()),
+                )?;
+                if removed > 0
+                    && let Some(item) = item(tx, id)?
+                {
+                    record_group(tx, actor, &item, group, Action::Unshared, None)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// The groups an item is shared with directly, in the order they were
+    /// added. Shares on the folders above it aren't included.
+    pub async fn group_shares(&self, id: ItemId) -> Result<Vec<GroupShare>, Error> {
+        self.inner
+            .db
+            .read(move |conn| {
+                let shares = conn
+                    .prepare(&format!(
+                        "SELECT {GROUP_SHARE_COLUMNS} FROM storage_group_shares g
+                         WHERE g.item_id = ?1 ORDER BY g.created_at, g.group_id"
+                    ))?
+                    .query_map([id.as_uuid()], |row| group_share_from_row(row, 0))?
+                    .collect::<Result<_, _>>()?;
+                Ok(shares)
+            })
+            .await
+    }
+
+    /// How many items are shared with `group`, such as to say what deleting
+    /// it takes away.
+    pub async fn group_share_count(&self, group: GroupId) -> Result<usize, Error> {
+        self.inner
+            .db
+            .read(move |conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT count(*) FROM storage_group_shares WHERE group_id = ?1",
+                    [group.as_uuid()],
+                    |row| row.get(0),
+                )?;
+                Ok(usize::try_from(count).unwrap_or_default())
             })
             .await
     }
@@ -246,28 +399,80 @@ impl Storage {
             .await
     }
 
-    /// What others shared with `user` directly, outside the trash, most
-    /// recently shared first.
+    /// What others shared with `user` directly or through a group they're
+    /// in, outside the trash, most recently shared first. Each item is
+    /// listed once.
     pub async fn shared_with(&self, user: UserId) -> Result<Vec<Shared>, Error> {
         self.inner
             .db
             .read(move |conn| {
-                let mut statement = conn.prepare(&format!(
-                    "{SHARED_SELECT} WHERE s.user_id = ?1 ORDER BY s.created_at DESC, i.name"
-                ))?;
-                let rows = statement.query_map([user.as_uuid()], |row| {
+                let mut found: Vec<Shared> = Vec::new();
+                let mut statement =
+                    conn.prepare(&format!("{SHARED_SELECT} WHERE s.user_id = ?1"))?;
+                for row in statement.query_map([user.as_uuid()], |row| {
                     Ok(Shared {
                         item: item_from_row(row)?,
                         share: share_from_row(row, 12)?,
+                        group: None,
                     })
-                })?;
-                let mut shared = Vec::new();
-                for row in rows {
-                    let row = row?;
+                })? {
+                    found.push(row?);
+                }
+                let mut statement = conn.prepare(&format!(
+                    "{GROUP_SHARED_SELECT}
+                     WHERE g.group_id IN ({}) AND i.owner_id != ?1",
+                    groups_of_sql("?1")
+                ))?;
+                for row in statement.query_map([user.as_uuid()], |row| {
+                    let share = group_share_from_row(row, 12)?;
+                    Ok(Shared {
+                        item: item_from_row(row)?,
+                        share: Share {
+                            item: share.item,
+                            user,
+                            level: share.level,
+                            shared_by: share.shared_by,
+                            created_at: share.created_at,
+                        },
+                        group: Some(share.group),
+                    })
+                })? {
+                    found.push(row?);
+                }
+
+                // One for each item: the direct share if there is one, else
+                // the newest, with the highest level of them all.
+                let mut each: HashMap<ItemId, Shared> = HashMap::new();
+                for shared in found {
+                    match each.get_mut(&shared.item.id) {
+                        None => {
+                            each.insert(shared.item.id, shared);
+                        }
+                        Some(kept) => {
+                            let level = kept.share.level.max(shared.share.level);
+                            let better = kept.group.is_some()
+                                && (shared.group.is_none()
+                                    || shared.share.created_at > kept.share.created_at);
+                            if better {
+                                *kept = shared;
+                            }
+                            kept.share.level = level;
+                        }
+                    }
+                }
+                let mut shared = Vec::with_capacity(each.len());
+                for row in each.into_values() {
                     if location(conn, row.item.id)?.visible {
                         shared.push(row);
                     }
                 }
+                shared.sort_by(|a, b| {
+                    b.share
+                        .created_at
+                        .cmp(&a.share.created_at)
+                        .then_with(|| a.item.name.cmp(&b.item.name))
+                        .then_with(|| a.item.id.cmp(&b.item.id))
+                });
                 Ok(shared)
             })
             .await
@@ -281,7 +486,9 @@ impl Storage {
             .db
             .read(move |conn| {
                 let mut statement = conn.prepare(&format!(
-                    "{FOUND_SELECT} WHERE i.id IN (SELECT item_id FROM storage_shares)"
+                    "{FOUND_SELECT} WHERE i.id IN (
+                         SELECT item_id FROM storage_shares
+                         UNION SELECT item_id FROM storage_group_shares)"
                 ))?;
                 let mut found = Vec::new();
                 for top in tops(conn, owner)? {
@@ -299,10 +506,23 @@ impl Storage {
                     let share = share?;
                     shares.entry(share.item).or_default().push(share);
                 }
+                let mut groups: HashMap<ItemId, Vec<GroupShare>> = HashMap::new();
+                let mut statement = conn.prepare(&format!(
+                    "SELECT {GROUP_SHARE_COLUMNS} FROM storage_group_shares g
+                     JOIN storage_items i ON i.id = g.item_id
+                     WHERE i.owner_id = ?1 ORDER BY g.created_at, g.group_id"
+                ))?;
+                for share in
+                    statement.query_map([owner.as_uuid()], |row| group_share_from_row(row, 0))?
+                {
+                    let share = share?;
+                    groups.entry(share.item).or_default().push(share);
+                }
                 let mut out: Vec<SharedOut> = found
                     .into_iter()
                     .map(|found| SharedOut {
                         shares: shares.remove(&found.item.id).unwrap_or_default(),
+                        groups: groups.remove(&found.item.id).unwrap_or_default(),
                         found,
                     })
                     .collect();
@@ -311,6 +531,7 @@ impl Storage {
                         out.shares
                             .iter()
                             .map(|share| share.created_at.clone())
+                            .chain(out.groups.iter().map(|share| share.created_at.clone()))
                             .max()
                     };
                     latest(b)
@@ -328,14 +549,8 @@ impl Storage {
         self.inner
             .db
             .read(move |conn| {
-                let ids = conn
-                    .prepare(
-                        "SELECT DISTINCT s.item_id FROM storage_shares s
-                         JOIN storage_items i ON i.id = s.item_id WHERE i.owner_id = ?1",
-                    )?
-                    .query_map([owner.as_uuid()], |row| Ok(ItemId::from_uuid(row.get(0)?)))?
-                    .collect::<Result<_, _>>()?;
-                Ok(ids)
+                let ids: HashSet<ItemId> = shared_by_anyone(conn, owner)?;
+                Ok(ids.into_iter().collect())
             })
             .await
     }
@@ -347,21 +562,24 @@ impl Storage {
             .read(move |conn| {
                 let events = conn
                     .prepare(
-                        "SELECT at, item_id, other_id, details ->> 'level', actor_id
+                        "SELECT at, item_id, other_id, details ->> 'level', actor_id,
+                                details ->> 'group'
                          FROM events_log
                          WHERE item_id = ?1 AND action IN ('shared', 'share_changed', 'unshared')
                          ORDER BY id",
                     )?
                     .query_map([id.as_uuid()], |row| {
+                        let group: Option<String> = row.get(5)?;
                         Ok(ShareEvent {
                             at: row.get(0)?,
                             item: ItemId::from_uuid(row.get(1)?),
-                            user: UserId::from_uuid(row.get(2)?),
+                            user: row.get::<_, Option<uuid::Uuid>>(2)?.map(UserId::from_uuid),
+                            group: group.and_then(|group| group.parse().ok()),
                             level: match row.get_ref(3)?.as_str_or_null()? {
                                 Some(_) => Some(ShareLevel::from_column(row, 3)?),
                                 None => None,
                             },
-                            by: UserId::from_uuid(row.get(4)?),
+                            by: row.get::<_, Option<uuid::Uuid>>(4)?.map(UserId::from_uuid),
                         })
                     })?
                     .collect::<Result<_, _>>()?;
@@ -372,6 +590,30 @@ impl Storage {
 }
 
 const SHARE_COLUMNS: &str = "s.item_id, s.user_id, s.level, s.shared_by, s.created_at";
+const GROUP_SHARE_COLUMNS: &str = "g.item_id, g.group_id, g.level, g.shared_by, g.created_at";
+
+fn group_share_from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<GroupShare> {
+    Ok(GroupShare {
+        item: ItemId::from_uuid(row.get(start)?),
+        group: GroupId::from_uuid(row.get(start + 1)?),
+        level: ShareLevel::from_column(row, start + 2)?,
+        shared_by: UserId::from_uuid(row.get(start + 3)?),
+        created_at: row.get(start + 4)?,
+    })
+}
+
+fn group_share(conn: &Connection, id: ItemId, group: GroupId) -> Result<Option<GroupShare>, Error> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {GROUP_SHARE_COLUMNS} FROM storage_group_shares g
+                 WHERE g.item_id = ?1 AND g.group_id = ?2"
+            ),
+            (id.as_uuid(), group.as_uuid()),
+            |row| group_share_from_row(row, 0),
+        )
+        .optional()?)
+}
 
 fn share_from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<Share> {
     Ok(Share {
@@ -414,6 +656,78 @@ fn record(
     Ok(events::record(conn, actor, &event)?)
 }
 
+/// Records sharing `item` with `group`, changing its access to `level`, or
+/// stopping. The details carry the group's name, for after it's deleted.
+fn record_group(
+    conn: &Connection,
+    actor: Actor,
+    item: &Item,
+    group: GroupId,
+    action: Action,
+    level: Option<ShareLevel>,
+) -> Result<(), Error> {
+    let name = identity::name_of(conn, group)?.unwrap_or_default();
+    let mut details = serde_json::json!({ "group": group, "name": name });
+    if let Some(level) = level {
+        details["level"] = level.as_str().into();
+    }
+    let event = NewEvent::about(action, item.id, item.owner).details(details);
+    changes::record_event(conn, &event)?;
+    Ok(events::record(conn, actor, &event)?)
+}
+
+/// Storage's [`identity::GroupHook`]: tells the devices of people who
+/// joined or left a group about each item shared with it, and removes a
+/// group's shares before it's deleted.
+pub(crate) fn group_changed(
+    tx: &Transaction<'_>,
+    actor: Actor,
+    change: &GroupChange<'_>,
+) -> rusqlite::Result<()> {
+    group_reach_changed(tx, actor, change).map_err(|err| match err {
+        Error::Database(db::Error::Sqlite(err)) => err,
+        other => rusqlite::Error::ToSqlConversionFailure(Box::new(other)),
+    })
+}
+
+fn group_reach_changed(
+    tx: &Transaction<'_>,
+    actor: Actor,
+    change: &GroupChange<'_>,
+) -> Result<(), Error> {
+    let shared: Vec<ItemId> = tx
+        .prepare("SELECT item_id FROM storage_group_shares WHERE group_id = ?1")?
+        .query_map([change.group.as_uuid()], |row| {
+            Ok(ItemId::from_uuid(row.get(0)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for id in shared {
+        let Some(item) = item(tx, id)? else { continue };
+        if change.deleting {
+            tx.execute(
+                "DELETE FROM storage_group_shares WHERE item_id = ?1 AND group_id = ?2",
+                (id.as_uuid(), change.group.as_uuid()),
+            )?;
+            record_group(tx, actor, &item, change.group, Action::Unshared, None)?;
+            continue;
+        }
+        let people = change
+            .joined
+            .iter()
+            .map(|&user| (user, true))
+            .chain(change.left.iter().map(|&user| (user, false)))
+            .filter(|&(user, _)| user != item.owner);
+        changes::note(tx, id, people)?;
+        // What's shared with them changed, and their lists of the folders
+        // inside it.
+        db::hint(Hint::item(live::DRIVE_ITEMS, id));
+    }
+    for &user in change.joined.iter().chain(change.left) {
+        db::hint(Hint::person(live::DRIVE_SHARED, user));
+    }
+    Ok(())
+}
+
 pub(crate) fn access(conn: &Connection, user: UserId, id: ItemId) -> Result<Option<Access>, Error> {
     let Some(item) = item(conn, id)? else {
         return Ok(None);
@@ -424,14 +738,18 @@ pub(crate) fn access(conn: &Connection, user: UserId, id: ItemId) -> Result<Opti
     if !location(conn, id)?.visible {
         return Ok(None);
     }
-    let mut levels = conn.prepare(
+    let mut levels = conn.prepare_cached(&format!(
         "WITH RECURSIVE up (id, parent_id) AS (
              SELECT id, parent_id FROM storage_items WHERE id = ?1
              UNION ALL
              SELECT i.id, i.parent_id FROM storage_items i JOIN up ON i.id = up.parent_id
          )
-         SELECT s.level FROM up JOIN storage_shares s ON s.item_id = up.id AND s.user_id = ?2",
-    )?;
+         SELECT s.level FROM up JOIN storage_shares s ON s.item_id = up.id AND s.user_id = ?2
+         UNION ALL
+         SELECT g.level FROM up JOIN storage_group_shares g ON g.item_id = up.id
+         WHERE g.group_id IN ({})",
+        groups_of_sql("?2")
+    ))?;
     let levels = levels
         .query_map((id.as_uuid(), user.as_uuid()), |row| {
             ShareLevel::from_column(row, 0)
@@ -448,16 +766,7 @@ pub(crate) fn people_with_access(conn: &Connection, id: ItemId) -> Result<Vec<Us
     };
     let mut people = vec![item.owner];
     if location(conn, id)?.visible {
-        let mut shared = conn.prepare(
-            "WITH RECURSIVE up (id, parent_id) AS (
-                 SELECT id, parent_id FROM storage_items WHERE id = ?1
-                 UNION ALL
-                 SELECT i.id, i.parent_id FROM storage_items i JOIN up ON i.id = up.parent_id
-             )
-             SELECT DISTINCT s.user_id FROM up JOIN storage_shares s ON s.item_id = up.id",
-        )?;
-        for user in shared.query_map([id.as_uuid()], |row| Ok(UserId::from_uuid(row.get(0)?)))? {
-            let user = user?;
+        for user in shared_above(conn, id)? {
             if user != item.owner {
                 people.push(user);
             }
@@ -466,21 +775,66 @@ pub(crate) fn people_with_access(conn: &Connection, id: ItemId) -> Result<Vec<Us
     Ok(people)
 }
 
-/// Where everything `user` can reach starts: their top folders, My Drive
-/// first, and each item shared with them that's outside the trash.
-/// The items `owner` shared with `with` themselves, not counting what's
-/// inside shared folders.
+/// Everyone `id` or a folder above it is shared with, directly or through
+/// a group, in the trash or not.
+pub(super) fn shared_above(conn: &Connection, id: ItemId) -> Result<Vec<UserId>, Error> {
+    let mut statement = conn.prepare_cached(&format!(
+        "WITH RECURSIVE up (id, parent_id) AS (
+             SELECT id, parent_id FROM storage_items WHERE id = ?1
+             UNION ALL
+             SELECT i.id, i.parent_id FROM storage_items i JOIN up ON i.id = up.parent_id
+         )
+         SELECT s.user_id FROM up JOIN storage_shares s ON s.item_id = up.id
+         UNION
+         SELECT m.user_id FROM up JOIN storage_group_shares g ON g.item_id = up.id
+         JOIN ({MEMBERSHIPS}) m ON m.group_id = g.group_id"
+    ))?;
+    let people = statement
+        .query_map([id.as_uuid()], |row| Ok(UserId::from_uuid(row.get(0)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(people)
+}
+
+/// Who `id` itself is shared with, directly or through a group, not
+/// counting folders above it.
+pub(super) fn shared_directly(conn: &Connection, id: ItemId) -> Result<HashSet<UserId>, Error> {
+    let people = conn
+        .prepare_cached(&format!(
+            "SELECT user_id FROM storage_shares WHERE item_id = ?1
+             UNION
+             SELECT m.user_id FROM storage_group_shares g
+             JOIN ({MEMBERSHIPS}) m ON m.group_id = g.group_id
+             WHERE g.item_id = ?1"
+        ))?
+        .query_map([id.as_uuid()], |row| Ok(UserId::from_uuid(row.get(0)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(people)
+}
+
+/// Who's in `group` now, for the changes and notices a share with it
+/// makes.
+pub(crate) fn group_members(conn: &Connection, group: GroupId) -> Result<Vec<UserId>, Error> {
+    Ok(identity::members_of(conn, group)?)
+}
+
+/// The items `owner` shared with `with` themselves, or with a group they're
+/// in, not counting what's inside shared folders.
 pub(super) fn shared_by_with(
     conn: &Connection,
     owner: UserId,
     with: UserId,
 ) -> Result<HashSet<ItemId>, Error> {
     let ids = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT s.item_id FROM storage_shares s
              JOIN storage_items i ON i.id = s.item_id
-             WHERE i.owner_id = ?1 AND s.user_id = ?2",
-        )?
+             WHERE i.owner_id = ?1 AND s.user_id = ?2
+             UNION
+             SELECT g.item_id FROM storage_group_shares g
+             JOIN storage_items i ON i.id = g.item_id
+             WHERE i.owner_id = ?1 AND g.group_id IN ({})",
+            groups_of_sql("?2")
+        ))?
         .query_map((owner.as_uuid(), with.as_uuid()), |row| {
             Ok(ItemId::from_uuid(row.get(0)?))
         })?
@@ -488,22 +842,35 @@ pub(super) fn shared_by_with(
     Ok(ids)
 }
 
-/// Which of `owner`'s items they shared with anyone.
+/// Which of `owner`'s items they shared with anyone or any group.
 pub(super) fn shared_by_anyone(conn: &Connection, owner: UserId) -> Result<HashSet<ItemId>, Error> {
     let ids = conn
         .prepare(
-            "SELECT DISTINCT s.item_id FROM storage_shares s
-             JOIN storage_items i ON i.id = s.item_id WHERE i.owner_id = ?1",
+            "SELECT s.item_id FROM storage_shares s
+             JOIN storage_items i ON i.id = s.item_id WHERE i.owner_id = ?1
+             UNION
+             SELECT g.item_id FROM storage_group_shares g
+             JOIN storage_items i ON i.id = g.item_id WHERE i.owner_id = ?1",
         )?
         .query_map([owner.as_uuid()], |row| Ok(ItemId::from_uuid(row.get(0)?)))?
         .collect::<Result<_, _>>()?;
     Ok(ids)
 }
 
+/// Where everything `user` can reach starts: their top folders, My Drive
+/// first, and each item shared with them, directly or through a group,
+/// that's outside the trash.
 pub(super) fn roots(conn: &Connection, user: UserId) -> Result<Vec<ItemId>, Error> {
     let mut roots = tops(conn, user)?;
     let shared: Vec<ItemId> = conn
-        .prepare("SELECT item_id FROM storage_shares WHERE user_id = ?1")?
+        .prepare_cached(&format!(
+            "SELECT item_id FROM storage_shares WHERE user_id = ?1
+             UNION
+             SELECT g.item_id FROM storage_group_shares g
+             JOIN storage_items i ON i.id = g.item_id
+             WHERE i.owner_id != ?1 AND g.group_id IN ({})",
+            groups_of_sql("?1")
+        ))?
         .query_map([user.as_uuid()], |row| Ok(ItemId::from_uuid(row.get(0)?)))?
         .collect::<Result<_, _>>()?;
     for id in shared {

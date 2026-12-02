@@ -16,7 +16,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use accordion_types::{ItemId, UserId};
+use accordion_types::{GroupId, ItemId, UserId};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::Value;
 
@@ -535,6 +535,18 @@ impl NewEvent {
         }
     }
 
+    /// The group a share, a change to one, or its removal is about, from
+    /// its details.
+    pub(crate) fn group(&self) -> Option<GroupId> {
+        if !matches!(
+            self.action,
+            Action::Shared | Action::ShareChanged | Action::Unshared
+        ) {
+            return None;
+        }
+        serde_json::from_value(self.details.get("group")?.clone()).ok()
+    }
+
     pub fn details(self, details: Value) -> Self {
         Self { details, ..self }
     }
@@ -995,20 +1007,35 @@ pub(crate) fn record(conn: &Connection, actor: Actor, event: &NewEvent) -> rusql
         ),
     )?;
     let id = conn.last_insert_rowid();
-    let notify = match event.action {
+    let notify: Vec<UserId> = match event.action {
+        // Sharing with a group tells everyone in it, apart from whoever
+        // shared it and the owner.
+        Action::Shared | Action::ShareChanged if event.other.is_none() => match event.group() {
+            Some(group) => crate::identity::members_of(conn, group)?
+                .into_iter()
+                .filter(|&user| Some(user) != actor.user && Some(user) != event.owner)
+                .collect(),
+            None => Vec::new(),
+        },
         Action::Shared
         | Action::ShareChanged
         | Action::Mentioned
         | Action::Replied
-        | Action::GroupJoined => event.other.filter(|&other| Some(other) != actor.user),
-        Action::LinkOpened | Action::ReminderDue | Action::ImportFinished => event.other,
+        | Action::GroupJoined => event
+            .other
+            .filter(|&other| Some(other) != actor.user)
+            .into_iter()
+            .collect(),
+        Action::LinkOpened | Action::ReminderDue | Action::ImportFinished => {
+            event.other.into_iter().collect()
+        }
         action if action.changes_files() => match (actor.user, event.owner) {
-            (Some(user), Some(owner)) if user != owner => Some(owner),
-            _ => None,
+            (Some(user), Some(owner)) if user != owner => vec![owner],
+            _ => Vec::new(),
         },
-        _ => None,
+        _ => Vec::new(),
     };
-    if let Some(user) = notify {
+    for user in notify {
         conn.execute(
             "INSERT INTO events_notices (user_id, event_id) VALUES (?1, ?2)",
             (user.as_uuid(), id),
@@ -1082,6 +1109,12 @@ fn hint(conn: &Connection, event: &NewEvent) -> rusqlite::Result<()> {
         (event.action, event.other)
     {
         db::hint(Hint::person(live::DRIVE_SHARED, other));
+    }
+    if let Some(group) = event.group() {
+        let people = crate::identity::members_of(conn, group)?;
+        for user in people {
+            db::hint(Hint::person(live::DRIVE_SHARED, user));
+        }
     }
     Ok(())
 }

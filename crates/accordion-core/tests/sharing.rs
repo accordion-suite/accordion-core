@@ -168,9 +168,9 @@ async fn removing_someone_works_at_once() {
     assert_eq!(
         history,
         [
-            (f.sam, Some(ShareLevel::Editor), f.alex),
-            (f.kim, Some(ShareLevel::Viewer), f.alex),
-            (f.sam, None, f.alex),
+            (Some(f.sam), Some(ShareLevel::Editor), Some(f.alex)),
+            (Some(f.kim), Some(ShareLevel::Viewer), Some(f.alex)),
+            (Some(f.sam), None, Some(f.alex)),
         ]
     );
 }
@@ -569,7 +569,8 @@ async fn shared_by_lists_what_the_owner_shared_and_unshare_all_ends_it() {
     s.storage.restore(f.album).await.unwrap();
 
     let removed = s.storage.unshare_all(f.holiday, f.alex).await.unwrap();
-    assert_eq!(removed.len(), 2);
+    assert_eq!(removed.people.len(), 2);
+    assert!(removed.groups.is_empty());
     assert_eq!(s.access(f.kim, f.holiday).await, None);
     // Sam still has the photo through its own share.
     assert_eq!(s.access(f.sam, f.photo).await, Some(Access::Editor));
@@ -586,6 +587,7 @@ async fn shared_by_lists_what_the_owner_shared_and_unshare_all_ends_it() {
             .unshare_all(f.holiday, f.alex)
             .await
             .unwrap()
+            .people
             .is_empty()
     );
 }

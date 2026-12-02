@@ -18,6 +18,7 @@ pub use app_code::{AppCode, MadeAppCode};
 pub use app_password::{AppPassword, AppPasswordSecret, AppPasswordUse, UsingAppPassword};
 pub use device_setup::{DeviceSetup, MadeDeviceSetup, SetupSecret, SetupUse};
 pub use groups::{Group, MAX_GROUP_NAME_LEN};
+pub(crate) use groups::{GroupChange, GroupHook, MEMBERSHIPS, groups_of_sql, members_of, name_of};
 pub use limits::SignInFrom;
 pub use members::{AppPasswords, LinkPurpose, LinkToken, Member, PasswordLink};
 pub use oauth::{AppRequest, AuthorizationCode, is_challenge};
@@ -26,7 +27,7 @@ pub use remote_device::{
 };
 pub use session::{AuthMethod, Client, Session, SessionToken, SignedIn};
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use accordion_types::{Role, SessionId, UserId};
@@ -403,6 +404,8 @@ pub struct Identity {
     /// Counts changes to the devices that may use remote access.
     remote_devices_changed: Arc<watch::Sender<u64>>,
     limits: Arc<Mutex<limits::Limits>>,
+    /// Set by storage, which keeps what groups are given.
+    group_hook: Arc<OnceLock<groups::GroupHook>>,
     actor: Actor,
 }
 
@@ -419,8 +422,15 @@ impl Identity {
             ended,
             remote_devices_changed: Arc::new(watch::Sender::new(0)),
             limits: Arc::default(),
+            group_hook: Arc::default(),
             actor: Actor::SERVER,
         })
+    }
+
+    /// Has storage told of changes to who's in each group. Only the first
+    /// call counts.
+    pub(crate) fn set_group_hook(&self, hook: GroupHook) {
+        let _ = self.group_hook.set(hook);
     }
 
     /// A handle that records sign-ins and account changes as `actor`, such

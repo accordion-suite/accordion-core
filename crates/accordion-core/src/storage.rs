@@ -29,7 +29,7 @@ mod view;
 pub use blobs::{Blob, ContentHash, Problem};
 pub(crate) use changes::forget_cursors;
 pub use changes::{Changes, PAGE as SYNC_PAGE, SyncChange, SyncItem, SyncPage, SyncStart};
-pub use shares::{Access, Share, ShareEvent, ShareLevel, Shared, SharedOut};
+pub use shares::{Access, GroupShare, Share, ShareEvent, ShareLevel, Shared, SharedOut, Unshared};
 pub(crate) use shares::{access, people_with_access};
 pub use upkeep::{Checked, Cleaned, Damage, Purged, RETENTION_CHOICES, Retention, StorageStatus};
 pub use uploads::Upload;
@@ -312,6 +312,26 @@ static MIGRATIONS: &[Migration] = &[
             UNIQUE (version_id, user_id)
         ) STRICT;
         CREATE INDEX storage_version_people_user ON storage_version_people (user_id);
+    ",
+    },
+    Migration {
+        version: 11,
+        name: "Share with groups",
+        sql: "
+        -- What a group may do with an item and everything inside it
+        -- (decision 35). Its members have it while they're in the group.
+        -- People's shares stay in storage_shares, so their queries are
+        -- unchanged.
+        CREATE TABLE storage_group_shares (
+            item_id BLOB NOT NULL REFERENCES storage_items (id) ON DELETE CASCADE,
+            group_id BLOB NOT NULL REFERENCES identity_groups (id) ON DELETE CASCADE,
+            level TEXT NOT NULL CHECK (level IN ('viewer', 'commenter', 'editor')),
+            -- Not a reference, so the record outlives the account.
+            shared_by BLOB NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (item_id, group_id)
+        ) STRICT, WITHOUT ROWID;
+        CREATE INDEX storage_group_shares_group ON storage_group_shares (group_id);
     ",
     },
 ];
@@ -725,6 +745,7 @@ impl Storage {
         // history into it.
         events::migrate(&db).await?;
         db.migrate(OWNER, MIGRATIONS).await?;
+        identity.set_group_hook(shares::group_changed);
         let blobs = Blobs::open(dir)?;
         let view = View::open(&dir.join("files"))?;
         check_hard_links(blobs.uploads(), view.root())?;
@@ -1830,10 +1851,7 @@ impl Storage {
             .read(move |conn| {
                 let item = item(conn, id)?.ok_or(Error::NotFound)?;
                 let now: HashSet<UserId> = people_with_access(conn, id)?.into_iter().collect();
-                let own: HashSet<UserId> = conn
-                    .prepare("SELECT user_id FROM storage_shares WHERE item_id = ?1")?
-                    .query_map([id.as_uuid()], |row| Ok(UserId::from_uuid(row.get(0)?)))?
-                    .collect::<Result<_, _>>()?;
+                let own = shares::shared_directly(conn, id)?;
                 let mut after: HashSet<UserId> =
                     people_with_access(conn, folder)?.into_iter().collect();
                 after.extend(own);
@@ -2561,6 +2579,14 @@ const SHARED_SELECT: &str = item_select!(
     "",
     ", s.item_id, s.user_id, s.level, s.shared_by, s.created_at",
     "storage_shares s JOIN storage_items i ON i.id = s.item_id"
+);
+
+/// Groups' shares joined to their items, as [`SHARED_SELECT`] (see
+/// `shares::group_share_from_row`).
+const GROUP_SHARED_SELECT: &str = item_select!(
+    "",
+    ", g.item_id, g.group_id, g.level, g.shared_by, g.created_at",
+    "storage_group_shares g JOIN storage_items i ON i.id = g.item_id"
 );
 
 /// The first `limit` of `found`, newest first. An item reached from more

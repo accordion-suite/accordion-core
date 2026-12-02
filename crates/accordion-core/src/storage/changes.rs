@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use accordion_types::{ItemId, UserId};
+use accordion_types::{GroupId, ItemId, UserId};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{Access, Error, Item, Storage, access, item, location, shares};
@@ -271,7 +271,7 @@ pub(super) fn record_event(conn: &Connection, event: &NewEvent) -> Result<(), Er
             reaching(conn, id)?.into_iter().map(|user| (user, true)),
         ),
         Action::Moved => {
-            let mut before: HashSet<UserId> = shared_directly(conn, id)?;
+            let mut before: HashSet<UserId> = shares::shared_directly(conn, id)?;
             if let Some(from) = event
                 .details
                 .get("from")
@@ -292,7 +292,22 @@ pub(super) fn record_event(conn: &Connection, event: &NewEvent) -> Result<(), Er
         }
         Action::Shared | Action::ShareChanged | Action::Unshared => match event.other {
             Some(other) => note(conn, id, [(other, true)]),
-            None => Ok(()),
+            // A group's share reaches everyone in it but the owner.
+            None => match event.group() {
+                Some(group) => {
+                    let owner = event.owner;
+                    let people = shares::group_members(conn, group)?;
+                    note(
+                        conn,
+                        id,
+                        people
+                            .into_iter()
+                            .filter(|&user| Some(user) != owner)
+                            .map(|user| (user, true)),
+                    )
+                }
+                None => Ok(()),
+            },
         },
         _ => Ok(()),
     }
@@ -325,6 +340,29 @@ pub(super) fn record_owner_deleting(conn: &Connection, owner: UserId) -> Result<
         .collect::<Result<_, _>>()?;
     for (id, user) in shares {
         note(conn, id, [(user, false)])?;
+    }
+    let groups: Vec<(ItemId, GroupId)> = conn
+        .prepare(
+            "SELECT g.item_id, g.group_id FROM storage_group_shares g
+             JOIN storage_items i ON i.id = g.item_id WHERE i.owner_id = ?1",
+        )?
+        .query_map([owner.as_uuid()], |row| {
+            Ok((
+                ItemId::from_uuid(row.get(0)?),
+                GroupId::from_uuid(row.get(1)?),
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (id, group) in groups {
+        let people = shares::group_members(conn, group)?;
+        note(
+            conn,
+            id,
+            people
+                .into_iter()
+                .filter(|&user| user != owner)
+                .map(|user| (user, false)),
+        )?;
     }
     Ok(())
 }
@@ -403,29 +441,11 @@ fn reaching(conn: &Connection, id: ItemId) -> Result<Vec<UserId>, Error> {
         return Ok(Vec::new());
     };
     let mut people = vec![owner];
-    let mut shared = conn.prepare_cached(
-        "WITH RECURSIVE up (id, parent_id) AS (
-             SELECT id, parent_id FROM storage_items WHERE id = ?1
-             UNION ALL
-             SELECT i.id, i.parent_id FROM storage_items i JOIN up ON i.id = up.parent_id
-         )
-         SELECT DISTINCT s.user_id FROM up JOIN storage_shares s ON s.item_id = up.id",
-    )?;
-    for user in shared.query_map([id.as_uuid()], |row| Ok(UserId::from_uuid(row.get(0)?)))? {
-        let user = user?;
+    for user in shares::shared_above(conn, id)? {
         if user != owner {
             people.push(user);
         }
     }
-    Ok(people)
-}
-
-/// Who `id` itself is shared with, not counting folders above it.
-fn shared_directly(conn: &Connection, id: ItemId) -> Result<HashSet<UserId>, Error> {
-    let people = conn
-        .prepare_cached("SELECT user_id FROM storage_shares WHERE item_id = ?1")?
-        .query_map([id.as_uuid()], |row| Ok(UserId::from_uuid(row.get(0)?)))?
-        .collect::<Result<_, _>>()?;
     Ok(people)
 }
 

@@ -100,13 +100,26 @@ static MIGRATIONS: &[Migration] = &[
             'previews_changed', 'sign_in_failed');
     ",
     },
+    Migration {
+        version: 4,
+        name: "Show groups in the admin log",
+        sql: "
+        DROP INDEX events_log_admin;
+        CREATE INDEX events_log_admin ON events_log (id) WHERE action IN (
+            'account_created', 'account_changed', 'account_deleted', 'module_changed',
+            'backup_changed', 'backup_restored', 'update_installed', 'retention_changed',
+            'previews_changed', 'sign_in_failed', 'group_created', 'group_renamed',
+            'group_deleted', 'group_joined', 'group_left');
+    ",
+    },
 ];
 
 /// The actions the admin log shows. It matches the `events_log_admin`
 /// index, so the admin log's query can use it.
 const ADMIN_ACTIONS: &str = "'account_created', 'account_changed', 'account_deleted', \
     'module_changed', 'backup_changed', 'backup_restored', 'update_installed', \
-    'retention_changed', 'previews_changed', 'sign_in_failed'";
+    'retention_changed', 'previews_changed', 'sign_in_failed', 'group_created', 'group_renamed', \
+    'group_deleted', 'group_joined', 'group_left'";
 
 /// Sign-ins and account changes, which make up someone's own activity log.
 const ACCOUNT_ACTIONS: &str = "'signed_in', 'sign_in_failed', 'signed_out', 'session_ended', \
@@ -338,6 +351,18 @@ pub enum Action {
     /// mentioning them. Like a mention, only `other` hears about it.
     /// Details as for [`Action::Mentioned`].
     Replied,
+    /// An admin made a group (decision 35). Details: `group`, its ID, and
+    /// `name`. Each person in it gets an [`Action::GroupJoined`].
+    GroupCreated,
+    /// Details: `group`, `from`, and `to`.
+    GroupRenamed,
+    /// Details: `group` and `name`, which is otherwise gone.
+    GroupDeleted,
+    /// `other` joined a group, and hears about it. Details: `group` and
+    /// `name`.
+    GroupJoined,
+    /// `other` left a group. Details: `group` and `name`.
+    GroupLeft,
 }
 
 impl Action {
@@ -382,10 +407,15 @@ impl Action {
             Self::ImportFinished => "import_finished",
             Self::Mentioned => "mentioned",
             Self::Replied => "replied",
+            Self::GroupCreated => "group_created",
+            Self::GroupRenamed => "group_renamed",
+            Self::GroupDeleted => "group_deleted",
+            Self::GroupJoined => "group_joined",
+            Self::GroupLeft => "group_left",
         }
     }
 
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 44] = [
         Self::Added,
         Self::Edited,
         Self::Renamed,
@@ -425,6 +455,11 @@ impl Action {
         Self::ImportFinished,
         Self::Mentioned,
         Self::Replied,
+        Self::GroupCreated,
+        Self::GroupRenamed,
+        Self::GroupDeleted,
+        Self::GroupJoined,
+        Self::GroupLeft,
     ];
 
     fn from_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Self> {
@@ -961,9 +996,11 @@ pub(crate) fn record(conn: &Connection, actor: Actor, event: &NewEvent) -> rusql
     )?;
     let id = conn.last_insert_rowid();
     let notify = match event.action {
-        Action::Shared | Action::ShareChanged | Action::Mentioned | Action::Replied => {
-            event.other.filter(|&other| Some(other) != actor.user)
-        }
+        Action::Shared
+        | Action::ShareChanged
+        | Action::Mentioned
+        | Action::Replied
+        | Action::GroupJoined => event.other.filter(|&other| Some(other) != actor.user),
         Action::LinkOpened | Action::ReminderDue | Action::ImportFinished => event.other,
         action if action.changes_files() => match (actor.user, event.owner) {
             (Some(user), Some(owner)) if user != owner => Some(owner),

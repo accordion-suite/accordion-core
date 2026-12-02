@@ -6,6 +6,7 @@
 mod app_code;
 mod app_password;
 mod device_setup;
+mod groups;
 pub mod limits;
 mod members;
 mod oauth;
@@ -16,6 +17,7 @@ mod session;
 pub use app_code::{AppCode, MadeAppCode};
 pub use app_password::{AppPassword, AppPasswordSecret, AppPasswordUse, UsingAppPassword};
 pub use device_setup::{DeviceSetup, MadeDeviceSetup, SetupSecret, SetupUse};
+pub use groups::{Group, MAX_GROUP_NAME_LEN};
 pub use limits::SignInFrom;
 pub use members::{AppPasswords, LinkPurpose, LinkToken, Member, PasswordLink};
 pub use oauth::{AppRequest, AuthorizationCode, is_challenge};
@@ -235,6 +237,34 @@ static MIGRATIONS: &[Migration] = &[
         ) STRICT, WITHOUT ROWID;
     ",
     },
+    Migration {
+        version: 10,
+        name: "Create groups",
+        sql: "
+        -- Named sets of people, made by admins (decision 35). Everyone is
+        -- built in: its members aren't stored, since it's every account
+        -- except guests.
+        CREATE TABLE identity_groups (
+            id BLOB PRIMARY KEY CHECK (length(id) = 16),
+            name TEXT NOT NULL,
+            everyone INTEGER NOT NULL DEFAULT 0 CHECK (everyone IN (0, 1)),
+            created_at TEXT NOT NULL
+        ) STRICT, WITHOUT ROWID;
+        CREATE UNIQUE INDEX identity_groups_everyone ON identity_groups (everyone)
+            WHERE everyone = 1;
+
+        CREATE TABLE identity_group_members (
+            group_id BLOB NOT NULL REFERENCES identity_groups (id) ON DELETE CASCADE,
+            user_id BLOB NOT NULL REFERENCES identity_users (id) ON DELETE CASCADE,
+            added_at TEXT NOT NULL,
+            PRIMARY KEY (group_id, user_id)
+        ) STRICT, WITHOUT ROWID;
+        CREATE INDEX identity_group_members_user ON identity_group_members (user_id);
+
+        INSERT INTO identity_groups (id, name, everyone, created_at)
+            VALUES (randomblob(16), 'Everyone', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+    ",
+    },
 ];
 
 /// Names that can't be usernames. Storage's plain view keeps each user's
@@ -309,6 +339,24 @@ pub enum Error {
         minutes_in_words(*wait)
     )]
     TooManyTries { wait: Duration },
+
+    #[error(
+        "Group names can be up to {} characters and can't be blank.",
+        groups::MAX_GROUP_NAME_LEN
+    )]
+    InvalidGroupName,
+
+    #[error("There's already a group with that name. Try a different one.")]
+    GroupNameTaken,
+
+    #[error("That group doesn't exist.")]
+    GroupNotFound,
+
+    #[error("Everyone always includes everyone, so it can't be renamed, changed, or deleted.")]
+    EveryoneGroup,
+
+    #[error("Guests can't be in groups.")]
+    GuestInGroup,
 
     #[error(transparent)]
     Database(#[from] db::Error),

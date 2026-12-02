@@ -80,6 +80,11 @@ id_type!(
 );
 
 id_type!(
+    /// The ID of a group of people (decision 35).
+    GroupId
+);
+
+id_type!(
     /// The ID of a link to a file or folder, for people without an account
     /// (decision 22).
     LinkId

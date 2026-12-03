@@ -3,6 +3,7 @@
 //! straight to the server or through the account's tunnel, whichever
 //! answers ([`crate::route`]).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +30,9 @@ use crate::tunnel::TunnelSetup;
 /// A request that takes longer than this, between pieces of a download,
 /// has stalled.
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// How often [`Client::follow_network`] checks whether the computer moved
+/// to another network.
+const NETWORK_CHECK: Duration = Duration::from_secs(3);
 /// Files up to this size are saved in one request. Bigger ones go up as a
 /// resumable upload, in pieces this size.
 pub const PIECE: u64 = 8 * 1024 * 1024;
@@ -296,6 +300,54 @@ impl Client {
     /// Whether the client has a tunnel for away from home.
     pub fn has_tunnel(&self) -> bool {
         self.route.has_tunnel()
+    }
+
+    /// Tells the client, and every clone of it, that the computer moved to
+    /// another network. Open connections end at once, rather than waiting
+    /// to time out on a network the computer has left, and the next one
+    /// tries the direct way and the tunnel afresh, direct first.
+    pub async fn network_changed(&self) {
+        self.route.network_changed().await;
+    }
+
+    /// Checks every few seconds whether the computer moved to another
+    /// network, and when it has, calls [`Client::network_changed`], then
+    /// `moved`, such as to sync straight away. It runs until it's dropped.
+    pub async fn follow_network(&self, moved: impl Fn()) {
+        let mut server = None;
+        let mut before = self.local_address(&mut server).await;
+        loop {
+            tokio::time::sleep(NETWORK_CHECK).await;
+            let now = self.local_address(&mut server).await;
+            if now != before {
+                before = now;
+                self.network_changed().await;
+                moved();
+            }
+        }
+    }
+
+    /// The address this computer would send from to reach the server,
+    /// which changes when it moves to another network, or `None` with no
+    /// network that reaches the server's address. Asking sends nothing:
+    /// connecting a UDP socket only picks the route. `server` keeps the
+    /// address the name last had, so a lookup that fails for a moment
+    /// doesn't look like a move.
+    async fn local_address(&self, server: &mut Option<SocketAddr>) -> Option<IpAddr> {
+        if let Ok(mut found) = tokio::net::lookup_host((self.host(), self.port())).await
+            && let Some(address) = found.next()
+        {
+            *server = Some(address);
+        }
+        let server = (*server)?;
+        let any: SocketAddr = if server.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let socket = tokio::net::UdpSocket::bind(any).await.ok()?;
+        socket.connect(server).await.ok()?;
+        Some(socket.local_addr().ok()?.ip())
     }
 
     /// Replaces the tunnel for away from home, for this client and every

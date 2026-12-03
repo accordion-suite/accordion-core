@@ -8,6 +8,10 @@
 //! network can't pass the certificate check, so the app never sends a
 //! request to it. At home the direct way usually wins, and away the tunnel
 //! does, with nothing to turn on or off.
+//!
+//! When the computer moves to another network, every open connection ends
+//! at once and the next one races both ways afresh, direct first, instead
+//! of waiting for a connection on the old network to time out.
 
 use std::future::Future;
 use std::io;
@@ -24,6 +28,7 @@ use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -92,6 +97,9 @@ pub(crate) struct Route {
     checked_at: Mutex<Option<Instant>>,
     /// Only this way, for tests and for trying the tunnel at home.
     only: Option<Via>,
+    /// Counts the computer's moves to another network. Each open
+    /// connection ends when it changes.
+    network: watch::Sender<u64>,
 }
 
 impl Route {
@@ -116,7 +124,21 @@ impl Route {
             last: AtomicU8::new(0),
             checked_at: Mutex::new(None),
             only,
+            network: watch::Sender::new(0),
         }
+    }
+
+    /// The computer moved to another network: open connections end, and
+    /// the next one tries the direct way first again, with the tunnel
+    /// started afresh from the new network.
+    pub(crate) async fn network_changed(&self) {
+        self.network.send_modify(|moves| *moves += 1);
+        self.last.store(0, Ordering::Relaxed);
+        *self
+            .checked_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self.running.lock().await = None;
     }
 
     /// The way that worked last, if any has.
@@ -188,13 +210,20 @@ impl Route {
                 Via::Direct => {
                     let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
                     tcp.set_nodelay(true)?;
-                    Ok(Inner::Tcp(tcp))
+                    Ok(Way::Tcp(tcp))
                 }
                 Via::Tunnel => {
                     let tunnel = self.tunnel().await?;
-                    Ok(Inner::Tunnel(tunnel.connect(self.port).await?))
+                    Ok(Way::Tunnel(tunnel.connect(self.port).await?))
                 }
             }
+        };
+        let ended = Ended::new(self.network.subscribe());
+        let open = async move {
+            open.await.map(|way| Inner {
+                way,
+                ended: Some(ended),
+            })
         };
         tokio::time::timeout(CONNECT_TIMEOUT, open)
             .await
@@ -314,9 +343,51 @@ impl tower_service::Service<Uri> for Connector {
 }
 
 /// A connection, before TLS.
-pub(crate) enum Inner {
+pub(crate) struct Inner {
+    way: Way,
+    /// Ready once the computer moves to another network. `None` after.
+    ended: Option<Ended>,
+}
+
+enum Way {
     Tcp(TcpStream),
     Tunnel(TunnelStream),
+}
+
+/// Waits for the computer to move to another network.
+struct Ended(Pin<Box<dyn Future<Output = ()> + Send>>);
+
+impl Ended {
+    fn new(mut network: watch::Receiver<u64>) -> Self {
+        Self(Box::pin(async move {
+            let _ = network.changed().await;
+        }))
+    }
+}
+
+impl Inner {
+    /// An error once the computer has moved to another network, so the
+    /// connection's reader or writer stops at once instead of waiting on a
+    /// network it's no longer on. Polling also wakes them when it moves.
+    fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let Some(ended) = &mut self.ended
+            && ended.0.as_mut().poll(cx).is_ready()
+        {
+            self.ended = None;
+            return Err(moved());
+        }
+        if self.ended.is_none() {
+            return Err(moved());
+        }
+        Ok(())
+    }
+}
+
+fn moved() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "the computer moved to another network",
+    )
 }
 
 /// A connection to the server, either way.
@@ -337,18 +408,22 @@ impl Connection for Stream {
 }
 
 macro_rules! each {
-    ($self:ident, $inner:ident => $body:expr) => {
-        match $self.get_mut() {
-            Inner::Tcp($inner) => {
+    ($self:ident, $cx:ident, $inner:ident => $body:expr) => {{
+        let this = $self.get_mut();
+        if let Err(err) = this.check($cx) {
+            return Poll::Ready(Err(err));
+        }
+        match &mut this.way {
+            Way::Tcp($inner) => {
                 let $inner = Pin::new($inner);
                 $body
             }
-            Inner::Tunnel($inner) => {
+            Way::Tunnel($inner) => {
                 let $inner = Pin::new($inner);
                 $body
             }
         }
-    };
+    }};
 }
 
 impl AsyncRead for Inner {
@@ -357,7 +432,7 @@ impl AsyncRead for Inner {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        each!(self, inner => inner.poll_read(cx, buf))
+        each!(self, cx, inner => inner.poll_read(cx, buf))
     }
 }
 
@@ -367,15 +442,20 @@ impl AsyncWrite for Inner {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        each!(self, inner => inner.poll_write(cx, buf))
+        each!(self, cx, inner => inner.poll_write(cx, buf))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        each!(self, inner => inner.poll_flush(cx))
+        each!(self, cx, inner => inner.poll_flush(cx))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        each!(self, inner => inner.poll_shutdown(cx))
+        // Closing a connection the network took is already done.
+        let this = self.get_mut();
+        match &mut this.way {
+            Way::Tcp(inner) => Pin::new(inner).poll_shutdown(cx),
+            Way::Tunnel(inner) => Pin::new(inner).poll_shutdown(cx),
+        }
     }
 }
 

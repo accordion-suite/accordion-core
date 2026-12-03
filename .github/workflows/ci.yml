@@ -11,3 +11,6 @@ permissions:
 jobs:
   rust:
     uses: accordion-suite/accordion/.github/workflows/rust.yml@main
+    with:
+      # The sync engine runs in the macOS app too.
+      macos: -p accordion-sync

@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::client::{Client, Error, RemoteChange, RemoteItem, hex};
 use crate::on_demand::{OnDemand, Status};
@@ -1062,7 +1063,8 @@ impl Engine {
 
     /// The local name for item `id`, called `name` on the server, in the
     /// server folder `parent` (decision 23). Windows and macOS see
-    /// `Report.pdf` and `report.pdf` as one name, so when items in a folder
+    /// `Report.pdf` and `report.pdf` as one name (and macOS also `é` as one
+    /// character or as `e` plus an accent), so when items in a folder
     /// clash, the one with the lowest ID keeps the name and the others get
     /// a number, such as `report (2).pdf`. Every device picks the same.
     fn local_name_in(&self, id: &str, name: &str, parent: &str) -> Result<String, Error> {
@@ -1070,13 +1072,16 @@ impl Engine {
         if !cfg!(any(windows, target_os = "macos")) {
             return Ok(wanted);
         }
-        let key = wanted.to_lowercase();
+        let key = clash_key(&wanted, cfg!(target_os = "macos"));
         let before = self
             .state
             .children(parent)
             .map_err(db)?
             .iter()
-            .filter(|other| other.id.as_str() < id && local_name(&other.name).to_lowercase() == key)
+            .filter(|other| {
+                other.id.as_str() < id
+                    && clash_key(&local_name(&other.name), cfg!(target_os = "macos")) == key
+            })
             .count();
         Ok(match before {
             0 => wanted,
@@ -1403,6 +1408,10 @@ fn ignored(name: &str) -> bool {
         || name.ends_with('~')
         || name.ends_with(".swp")
         || name == ".DS_Store"
+        // macOS keeps a file's extra details in `._` files beside it on
+        // drives that can't hold them, and a folder's own icon in `Icon\r`.
+        || name.starts_with("._")
+        || name == "Icon\r"
 }
 
 fn is_root_dir(path: &str) -> bool {
@@ -1435,6 +1444,14 @@ fn local_name(name: &str) -> String {
     } else {
         name.to_owned()
     }
+}
+
+/// What makes two local names the same name to the computer. Windows and
+/// macOS ignore case, and macOS also ignores how accented letters are
+/// stored, so `é` as one character or as `e` plus an accent is one name.
+fn clash_key(name: &str, mac: bool) -> String {
+    let lower = name.to_lowercase();
+    if mac { lower.nfc().collect() } else { lower }
 }
 
 /// A name Windows can hold: `_` for each character it doesn't allow, and
@@ -1586,6 +1603,32 @@ mod tests {
         assert_eq!(windows_name("Console.txt"), "Console.txt");
         assert_eq!(windows_name("Budget.xlsx"), "Budget.xlsx");
         assert_eq!(windows_name("tab\there"), "tab_here");
+    }
+
+    #[test]
+    fn macs_see_accented_letters_stored_either_way_as_one_name() {
+        let composed = "Caf\u{e9}.txt";
+        let decomposed = "Cafe\u{301}.txt";
+        assert_eq!(clash_key(composed, true), clash_key(decomposed, true));
+        assert_eq!(
+            clash_key("CAF\u{c9}.txt", true),
+            clash_key(decomposed, true)
+        );
+        // Windows tells them apart, as it does any two spellings.
+        assert_ne!(clash_key(composed, false), clash_key(decomposed, false));
+        assert_eq!(
+            clash_key("Report.pdf", false),
+            clash_key("report.pdf", false)
+        );
+    }
+
+    #[test]
+    fn skips_the_files_macos_makes_for_itself() {
+        assert!(ignored(".DS_Store"));
+        assert!(ignored("._Budget.xlsx"));
+        assert!(ignored("Icon\r"));
+        assert!(!ignored("Icon"));
+        assert!(!ignored("Budget.xlsx"));
     }
 
     #[test]

@@ -37,6 +37,9 @@ thiserror = "2.0.21"
 tokio = { version = "1.53.3", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 tower-service = "0.3.3"
+# macOS treats a name with `é` as one character or as `e` plus an accent as
+# one name. The same version as core's.
+unicode-normalization = "0.1.26"
 
 [target.'cfg(windows)'.dependencies]
 # For NTFS file IDs, which find a moved file as inodes do elsewhere. The

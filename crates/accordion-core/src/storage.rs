@@ -36,6 +36,7 @@ pub use uploads::Upload;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -332,6 +333,18 @@ static MIGRATIONS: &[Migration] = &[
             PRIMARY KEY (item_id, group_id)
         ) STRICT, WITHOUT ROWID;
         CREATE INDEX storage_group_shares_group ON storage_group_shares (group_id);
+    ",
+    },
+    Migration {
+        version: 12,
+        name: "Add a default storage limit",
+        sql: "
+        -- The limit an admin's new accounts start with. No row means no
+        -- limit. Changing it leaves existing accounts' limits alone.
+        CREATE TABLE storage_default_quota (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            bytes INTEGER NOT NULL CHECK (bytes > 0)
+        ) STRICT;
     ",
     },
 ];
@@ -2113,6 +2126,49 @@ impl Storage {
                         "DELETE FROM storage_quotas WHERE owner_id = ?1",
                         [owner.as_uuid()],
                     )?,
+                };
+                Ok(())
+            })
+            .await
+    }
+
+    /// The limit new accounts start with, or `None` for no limit.
+    pub async fn default_quota(&self) -> Result<Option<u64>, Error> {
+        self.inner
+            .db
+            .read(|conn| {
+                Ok(conn
+                    .query_row("SELECT bytes FROM storage_default_quota", [], |row| {
+                        size_from(row, 0)
+                    })
+                    .optional()?)
+            })
+            .await
+    }
+
+    /// Sets the limit new accounts start with, or `None` for no limit.
+    /// Existing accounts keep theirs. Whoever adds an account applies it
+    /// with [`Storage::set_quota`], so the limit shows in the log like any
+    /// other.
+    pub async fn set_default_quota(&self, bytes: Option<NonZeroU64>) -> Result<(), Error> {
+        let bytes = bytes.map(NonZeroU64::get);
+        let actor = self.actor;
+        self.inner
+            .db
+            .write(move |tx| {
+                record(
+                    tx,
+                    actor,
+                    NewEvent::new(Action::AccountChanged)
+                        .details(serde_json::json!({ "change": "default_quota", "bytes": bytes })),
+                )?;
+                match bytes {
+                    Some(bytes) => tx.execute(
+                        "INSERT INTO storage_default_quota (id, bytes) VALUES (1, ?1)
+                         ON CONFLICT (id) DO UPDATE SET bytes = excluded.bytes",
+                        [to_sql_size(bytes)],
+                    )?,
+                    None => tx.execute("DELETE FROM storage_default_quota", [])?,
                 };
                 Ok(())
             })

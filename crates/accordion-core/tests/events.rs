@@ -2,6 +2,7 @@
 //! kept (decision 18).
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU64;
 
 use accordion_core::db::Database;
 use accordion_core::events::{Action, Actor, Event, Events, NewEvent, Via};
@@ -452,6 +453,38 @@ async fn sign_ins_and_account_changes_make_up_the_activity_log() {
     let latest = &s.events.admin_log(None, 1).await.unwrap()[0];
     assert_eq!(latest.action, Action::AccountDeleted);
     assert_eq!(latest.details, json!({ "name": "sam" }));
+}
+
+#[tokio::test]
+async fn the_default_storage_limit_is_kept_and_logged() {
+    let s = start().await;
+    let alex = s.user("alex").await;
+    let sam = s.user("sam").await;
+    assert_eq!(s.storage.default_quota().await.unwrap(), None);
+
+    s.by(alex)
+        .set_default_quota(NonZeroU64::new(5_000))
+        .await
+        .unwrap();
+    assert_eq!(s.storage.default_quota().await.unwrap(), Some(5_000));
+    // It's for new accounts only, so existing ones keep no limit.
+    assert_eq!(s.storage.usage(sam).await.unwrap().quota, None);
+    let latest = &s.events.admin_log(None, 1).await.unwrap()[0];
+    assert_eq!(latest.action, Action::AccountChanged);
+    assert_eq!(latest.actor, Some(alex));
+    assert_eq!(latest.other, None);
+    assert_eq!(
+        latest.details,
+        json!({ "change": "default_quota", "bytes": 5_000 })
+    );
+
+    s.by(alex).set_default_quota(None).await.unwrap();
+    assert_eq!(s.storage.default_quota().await.unwrap(), None);
+    let latest = &s.events.admin_log(None, 1).await.unwrap()[0];
+    assert_eq!(
+        latest.details,
+        json!({ "change": "default_quota", "bytes": null })
+    );
 }
 
 #[tokio::test]

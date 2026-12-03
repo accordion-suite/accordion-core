@@ -25,7 +25,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use accordion_sync::add::add as add_account;
 use accordion_sync::oauth::Pending;
@@ -60,6 +60,12 @@ Usage:
 const EVERY: Duration = Duration::from_secs(5);
 /// How long to wait before trying an unreachable server again.
 const RETRY: Duration = Duration::from_secs(30);
+/// How often an account without a tunnel asks the server for one, so
+/// remote access turned on after it started reaches it.
+const LOOK_FOR_TUNNEL: Duration = Duration::from_secs(5 * 60);
+/// How often an account with a tunnel registers its key again, so its
+/// setup follows a new port or address.
+const RENEW_TUNNEL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Account {
@@ -375,12 +381,25 @@ async fn keep_in_sync(name: String, mut engine: Engine, client: Client, once: bo
     let mut shown: HashSet<String> = HashSet::new();
     let mut unreachable = false;
     let mut via = None;
+    // Starting the account registered the tunnel just now.
+    let mut renewed = Instant::now();
     loop {
         match engine.sync().await {
             Ok(report) => {
                 if unreachable {
                     println!("{name}: connected again.");
                     unreachable = false;
+                }
+                let due = if client.has_tunnel() {
+                    RENEW_TUNNEL
+                } else {
+                    LOOK_FOR_TUNNEL
+                };
+                if !once && renewed.elapsed() >= due {
+                    renewed = Instant::now();
+                    if let Ok(Some(setup)) = client.renew_tunnel().await {
+                        keep_tunnel(&name, setup);
+                    }
                 }
                 if client.via() != via {
                     via = client.via();
@@ -491,6 +510,20 @@ fn state_path(name: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|err| format!("Couldn't make {}: {err}", dir.display()))?;
     Ok(dir.join(format!("{name}.db")))
+}
+
+/// Keeps a renewed tunnel setup with the account, for the next start. If
+/// saving fails, the next start registers the key again.
+fn keep_tunnel(name: &str, setup: TunnelSetup) {
+    let Ok(mut accounts) = load() else { return };
+    if let Some(account) = accounts
+        .accounts
+        .iter_mut()
+        .find(|account| account.name == name)
+    {
+        account.tunnel = Some(setup);
+        let _ = save(&accounts);
+    }
 }
 
 fn load() -> Result<Accounts, String> {

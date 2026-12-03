@@ -81,7 +81,10 @@ pub(crate) struct Route {
     /// For HTTPS. Plain HTTP is only for a development server on this
     /// computer.
     tls: Option<TlsConnector>,
-    tunnel: Option<TunnelSetup>,
+    /// The account's tunnel setup. An app replaces it when the server's
+    /// changes, such as when remote access is turned on after the app
+    /// started.
+    tunnel: Mutex<Option<TunnelSetup>>,
     running: tokio::sync::Mutex<Option<Arc<Tunnel>>>,
     /// The way that worked last.
     last: AtomicU8,
@@ -108,7 +111,7 @@ impl Route {
                 .to_owned(),
             port: uri.port_u16().unwrap_or(if https { 443 } else { 80 }),
             tls: tls.filter(|_| https).map(TlsConnector::from),
-            tunnel,
+            tunnel: Mutex::new(tunnel),
             running: tokio::sync::Mutex::new(None),
             last: AtomicU8::new(0),
             checked_at: Mutex::new(None),
@@ -123,7 +126,29 @@ impl Route {
 
     /// Whether the account has a tunnel to try.
     pub(crate) fn has_tunnel(&self) -> bool {
-        self.tunnel.is_some()
+        self.setup().is_some()
+    }
+
+    pub(crate) fn setup(&self) -> Option<TunnelSetup> {
+        self.tunnel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the account's tunnel setup. A running tunnel with the old
+    /// setup stops once its connections end, and the next connection that
+    /// needs one starts the new. Returns whether the setup changed.
+    pub(crate) async fn set_tunnel(&self, setup: Option<TunnelSetup>) -> bool {
+        {
+            let mut current = self.tunnel.lock().unwrap_or_else(PoisonError::into_inner);
+            if *current == setup {
+                return false;
+            }
+            *current = setup;
+        }
+        *self.running.lock().await = None;
+        true
     }
 
     /// The server's name and port.
@@ -182,7 +207,7 @@ impl Route {
     }
 
     async fn connect(&self) -> io::Result<Stream> {
-        let ways: Vec<Via> = match (self.only, &self.tunnel) {
+        let ways: Vec<Via> = match (self.only, self.setup()) {
             (Some(only), _) => vec![only],
             (None, None) => vec![Via::Direct],
             (None, Some(_)) => {
@@ -242,7 +267,7 @@ impl Route {
 
     /// The account's tunnel, started the first time it's needed.
     async fn tunnel(&self) -> io::Result<Arc<Tunnel>> {
-        let Some(setup) = &self.tunnel else {
+        let Some(setup) = self.setup() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "this account has no tunnel",
@@ -252,7 +277,7 @@ impl Route {
         if let Some(tunnel) = &*running {
             return Ok(Arc::clone(tunnel));
         }
-        let tunnel = Arc::new(Tunnel::start(setup).await?);
+        let tunnel = Arc::new(Tunnel::start(&setup).await?);
         *running = Some(Arc::clone(&tunnel));
         Ok(tunnel)
     }

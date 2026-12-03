@@ -298,6 +298,36 @@ impl Client {
         self.route.has_tunnel()
     }
 
+    /// Replaces the tunnel for away from home, for this client and every
+    /// clone of it. Returns whether it changed.
+    pub async fn set_tunnel(&self, setup: Option<TunnelSetup>) -> bool {
+        self.route.set_tunnel(setup).await
+    }
+
+    /// Registers the app's tunnel key again, or a new key if it has no
+    /// tunnel yet, and switches to the setup the server returns. An app
+    /// calls it now and then while it reaches the server, so remote access
+    /// turned on after it started, or a new port or address, reaches it
+    /// without a restart. Returns the setup when it changed, for the app
+    /// to keep with the account.
+    pub async fn renew_tunnel(&self) -> Result<Option<TunnelSetup>, Error> {
+        let private_key = self
+            .route
+            .setup()
+            .map_or_else(|| crate::tunnel::new_key().0, |setup| setup.private_key);
+        let public_key = crate::tunnel::public_key(&private_key)
+            .ok_or_else(|| Error::Server("the tunnel key isn't valid".into()))?;
+        let setup = self
+            .register_tunnel(&public_key)
+            .await?
+            .with_key(private_key);
+        Ok(self
+            .route
+            .set_tunnel(Some(setup.clone()))
+            .await
+            .then_some(setup))
+    }
+
     /// Who the session belongs to. It also checks the server answers.
     pub async fn me(&self) -> Result<Me, Error> {
         let reply: Value = parse(&self.get("/api/session").await?)?;

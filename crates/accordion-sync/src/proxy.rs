@@ -83,7 +83,14 @@ struct Account {
 impl Proxy {
     /// Starts the proxy on a free port of `127.0.0.1`.
     pub fn start() -> io::Result<Self> {
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        Self::start_on(0)
+    }
+
+    /// Starts the proxy on `port` of `127.0.0.1`, or a free one for 0. On
+    /// macOS, changing the proxy setting needs an admin's password, so the
+    /// app there keeps the port its setting already names.
+    pub fn start_on(port: u16) -> io::Result<Self> {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {

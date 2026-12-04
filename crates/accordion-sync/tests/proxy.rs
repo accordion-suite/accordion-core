@@ -185,6 +185,25 @@ async fn serves_the_script_only_by_its_own_address() {
     assert_eq!(status, "HTTP/1.1 404 Not Found");
 }
 
+/// On macOS the setting names the proxy's port, so the app starts it there
+/// again, and the script works without a version.
+#[tokio::test]
+async fn starts_again_on_the_port_it_had() {
+    let port = Proxy::start().unwrap().port();
+    let proxy = Proxy::start_on(port).unwrap();
+    assert_eq!(proxy.port(), port);
+    proxy.expect("home", "https://ourhome.dedyn.io");
+    let (status, stream) = ask(
+        &proxy,
+        &format!("GET /accordion.pac HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(body(stream).await.contains("\"ourhome.dedyn.io\""));
+    // A port that's taken can't be had.
+    assert!(Proxy::start_on(port).is_err());
+}
+
 #[tokio::test]
 async fn waits_for_an_account_thats_starting() {
     let (port, cert) = server().await;

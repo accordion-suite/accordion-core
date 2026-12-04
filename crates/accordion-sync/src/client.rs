@@ -387,6 +387,15 @@ impl Client {
             .map_err(|err| Error::Server(format!("the server's answer didn't make sense ({err})")))
     }
 
+    /// The modules that are on and open in the browser, such as `drive`
+    /// and `notes`, in the server's order. Live updates send a `modules`
+    /// hint when an admin turns one on or off.
+    pub async fn modules(&self) -> Result<Vec<String>, Error> {
+        let reply: Value = parse(&self.get("/api/session").await?)?;
+        serde_json::from_value(reply["modules"].clone())
+            .map_err(|err| Error::Server(format!("the server's answer didn't make sense ({err})")))
+    }
+
     /// Registers the app's tunnel key, made on this device, for its
     /// session, and returns the server's half of the setup.
     pub async fn register_tunnel(&self, public_key: &str) -> Result<TunnelReply, Error> {

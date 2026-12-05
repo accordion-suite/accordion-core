@@ -12,6 +12,7 @@ pub mod limits;
 mod members;
 mod oauth;
 pub mod password;
+mod pictures;
 mod remote_device;
 mod session;
 
@@ -24,6 +25,7 @@ pub(crate) use groups::{GroupChange, GroupHook, MEMBERSHIPS, groups_of_sql, memb
 pub use limits::SignInFrom;
 pub use members::{AppPasswords, LinkPurpose, LinkToken, Member, PasswordLink};
 pub use oauth::{AppRequest, AuthorizationCode, is_challenge};
+pub use pictures::{MAX_PICTURE_BYTES, NewPicture, PRESETS, Picture, PictureFile};
 pub use remote_device::{
     MAX_PER_PERSON as MAX_REMOTE_DEVICES, NewRemoteDevice, RemoteDevice, TunnelPeer,
 };
@@ -284,6 +286,26 @@ static MIGRATIONS: &[Migration] = &[
         ) STRICT, WITHOUT ROWID;
     ",
     },
+    Migration {
+        version: 12,
+        name: "Create each person's picture",
+        sql: "
+        -- Each person's picture (decision 37): a preset the web app draws,
+        -- by name, or an uploaded picture already passed through the
+        -- sandbox. No row means their initial. The version changes with the
+        -- picture, so browsers can cache it for good.
+        CREATE TABLE identity_pictures (
+            user_id BLOB PRIMARY KEY REFERENCES identity_users (id) ON DELETE CASCADE,
+            preset TEXT,
+            image BLOB,
+            media_type TEXT,
+            version TEXT NOT NULL,
+            changed_at TEXT NOT NULL,
+            CHECK ((preset IS NULL) = (image IS NOT NULL)),
+            CHECK ((image IS NULL) = (media_type IS NULL))
+        ) STRICT;
+    ",
+    },
 ];
 
 /// Names that can't be usernames. Storage's plain view keeps each user's
@@ -322,6 +344,9 @@ pub enum Error {
 
     #[error("That account doesn't exist.")]
     UserNotFound,
+
+    #[error("Choose a picture from the list, or upload a JPEG, PNG, or WebP.")]
+    UnknownPicture,
 
     #[error("Choose admin or standard user for this account.")]
     RoleNotAllowed,

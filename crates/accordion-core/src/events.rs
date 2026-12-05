@@ -313,8 +313,9 @@ pub enum Action {
     /// `other` is the new account. Details: `role`.
     AccountCreated,
     /// `other` is the account. Details: `change`, one of `role`, `name`,
-    /// `turned_off`, `turned_on`, `password_link`, or `quota`, and the new
-    /// value where there is one. With `change` `default_quota`, the limit
+    /// `turned_off`, `turned_on`, `password_link`, `quota`, `picture`, or
+    /// `picture_removed` (an admin's change to someone's picture), and the
+    /// new value where there is one. With `change` `default_quota`, the limit
     /// new accounts start with, there's no `other`, and `bytes` is null for
     /// no limit.
     AccountChanged,

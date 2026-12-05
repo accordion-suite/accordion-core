@@ -102,7 +102,9 @@ impl From<identity::Error> for ApiError {
         use identity::Error::*;
         let status = match err {
             InvalidUsername | InvalidDisplayName | PasswordTooShort | PasswordTooLong
-            | RoleNotAllowed | InvalidGroupName | GuestInGroup => StatusCode::BAD_REQUEST,
+            | RoleNotAllowed | InvalidGroupName | GuestInGroup | UnknownPicture => {
+                StatusCode::BAD_REQUEST
+            }
             UsernameTaken | UsernameReserved | OwnerExists | OwnerAccount
             | TooManyRemoteDevices | NoRemoteAddressLeft | GroupNameTaken | EveryoneGroup => {
                 StatusCode::CONFLICT

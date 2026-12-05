@@ -108,8 +108,8 @@ impl DavUser {
 fn ask_for_app_password() -> Response {
     let mut response = ApiError::new(
         StatusCode::UNAUTHORIZED,
-        "Sign in with your username and an app password. Your account password doesn't \
-         work here. Create an app password in your account settings, then try again.",
+        "Sign in with your username and an app password, not your account password. Create one in \
+         Settings, under Apps and devices.",
     )
     .into_response();
     response.headers_mut().insert(

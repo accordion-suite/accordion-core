@@ -159,8 +159,8 @@ pub async fn add(
         }
         None if BrowserSetup::parse(typed).is_some() => {
             return Err(Error::Refused(
-                "That setup signs you in through the browser, which Accordion's app for Windows \
-                 does. Ask your admin for a code from Apps and devices instead."
+                "That setup signs in through a browser, which only the desktop app can do. Ask your \
+                 admin for a code instead."
                     .into(),
             ));
         }

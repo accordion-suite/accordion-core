@@ -181,8 +181,8 @@ async fn add(args: &[String]) -> Result<(), String> {
     let name = name.unwrap_or_else(|| host_of(&added.server));
     if accounts.accounts.iter().any(|account| account.name == name) {
         return Err(format!(
-            "There's already an account named {name}. Choose another with --name, then add it \
-             again with a new code."
+            "There's already an account named {name}. Choose another with --name, and use a new \
+             code."
         ));
     }
     std::fs::create_dir_all(&folder)
@@ -307,8 +307,8 @@ fn remove(args: &[String]) -> Result<(), String> {
     save(&accounts)?;
     let _ = std::fs::remove_file(state_path(name)?);
     println!(
-        "Stopped syncing {name}. Its folder and files are still here. To sign this device out, \
-         sign it out in Accordion's Settings."
+        "Stopped syncing {name}. Its folder and files stay here. To sign this device out, use \
+         Accordion's Settings."
     );
     Ok(())
 }

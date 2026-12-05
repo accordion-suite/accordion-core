@@ -708,10 +708,7 @@ async fn cancels_and_still_reports() {
     let import = server.run(None).await;
     assert_eq!(import.state, State::Canceled);
     let report = server.text(import.report.unwrap()).await;
-    assert!(
-        report.contains("You canceled it before it finished."),
-        "{report}"
-    );
+    assert!(report.contains("You canceled it."), "{report}");
 }
 
 #[tokio::test]
@@ -803,7 +800,7 @@ async fn checks_what_it_is_asked_to_import() {
         import
             .error
             .unwrap()
-            .contains("The app that does may have been turned off")
+            .contains("maybe because its app is turned off")
     );
     let kind = server
         .storage

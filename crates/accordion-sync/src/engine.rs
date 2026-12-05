@@ -739,9 +739,8 @@ impl Engine {
         let known = self.state.all().map_err(db)?;
         if known.iter().any(|k| k.path == MY_DRIVE) && !self.root.join(MY_DRIVE).is_dir() {
             report.notices.push(format!(
-                "The {MY_DRIVE} folder is missing from {}, so nothing was sent to Accordion. If \
-                 it's on a drive that isn't plugged in, plug it in. Nothing in Accordion was \
-                 deleted.",
+                "The {MY_DRIVE} folder is missing from {}, so nothing was synced. If it's on a \
+                 drive that isn't plugged in, plug it in. Nothing in Accordion was deleted.",
                 self.root.display()
             ));
             return Ok(());
@@ -894,7 +893,7 @@ impl Engine {
             if item.access == "viewer" {
                 let copy = self.copy_to_my_drive(&item, report)?;
                 report.notices.push(format!(
-                    "You can only view {}, so your changes are kept as {copy}, which is yours.",
+                    "You can only view {}, so your changes are saved as {copy}.",
                     item.path
                 ));
                 continue;

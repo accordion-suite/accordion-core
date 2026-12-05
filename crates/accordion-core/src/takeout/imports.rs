@@ -635,9 +635,8 @@ impl Imports {
                 && self.importer(product).is_none()
             {
                 return Ok(Some(Ending::Failed(format!(
-                    "Accordion can't convert {} now. The app that does may have been turned \
-                     off. Ask your admin to turn it on, then import the same archives again. \
-                     What already came over is skipped.",
+                    "Accordion can't convert {} now, maybe because its app is turned off. Ask your \
+                     admin to turn it on, then import again. What already came over is skipped.",
                     escape(product)
                 ))));
             }
@@ -672,9 +671,8 @@ impl Imports {
                 && bytes > room
             {
                 return Ok(Some(Ending::Failed(format!(
-                    "There isn't enough space in your storage. The import needs {}, and {} is \
-                     left. Delete some files and empty the trash, or ask your admin for more \
-                     space, then import again.",
+                    "There isn't enough space. The import needs {}, and {} is left. Free up space \
+                     or ask your admin for more, then import again.",
                     size(bytes),
                     size(room)
                 ))));
@@ -813,9 +811,9 @@ impl Imports {
                 }
                 (Some(_), None) => {
                     return Ok(Some(format!(
-                        "Accordion can't convert {} now. The app that does may have been \
-                         turned off. Ask your admin to turn it on, then import the same \
-                         archives again. What already came over is skipped.",
+                        "Accordion can't convert {} now, maybe because its app is turned off. Ask \
+                         your admin to turn it on, then import again. What already came over is \
+                         skipped.",
                         escape(&product)
                     )));
                 }
@@ -1034,8 +1032,8 @@ impl Imports {
         ));
         match state {
             State::Canceled => text.push_str(
-                "You canceled it before it finished. Import the same archives again to bring \
-                 the rest. What already came over is skipped.\n\n",
+                "You canceled it. Import the same archives again to bring the rest. What already \
+                 came over is skipped.\n\n",
             ),
             State::Failed => {
                 text.push_str("It stopped before it finished. ");

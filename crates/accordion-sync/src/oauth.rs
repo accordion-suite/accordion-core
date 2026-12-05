@@ -244,8 +244,7 @@ impl Pending {
                 respond(
                     &mut stream,
                     "400 Bad Request",
-                    "This isn't the sign-in the app started. Go back to the app, and start \
-                     signing in again.",
+                    "This isn't the sign-in the app started. Start signing in again from the app.",
                 )
                 .await;
                 continue;

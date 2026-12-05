@@ -1515,8 +1515,8 @@ impl Thumbnails {
         let sandbox = Sandbox::new(&tools.launcher).with_workers(tools.workers.as_ref());
         let unavailable = unavailable(&tools, &sandbox);
         let layers = (sandbox.uses_service() && accordion_sandbox::check().is_err()).then(|| {
-            "The programs that read files run as users of their own, without Landlock, which \
-             this server's kernel doesn't have. Landlock would add one more layer around them."
+            "Programs that read files run as their own users. This server's kernel has no Landlock, \
+             which would add another layer."
                 .to_owned()
         });
         let videos = videos_unavailable(&tools);

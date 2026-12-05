@@ -2431,8 +2431,7 @@ fn describe(failure: &Failure, repository: &Repository) -> String {
              Reinstall Accordion, then try again."
         ),
         Failure::NoRepository if repository.keys.is_some() => format!(
-            "There's no backup in {place}. Check that the bucket still exists at your \
-             storage provider, then try again."
+            "There's no backup in {place}. Check that the bucket still exists, then try again."
         ),
         Failure::NoRepository if repository.ssh.is_some() || repository.login.is_some() => {
             format!(
@@ -2441,8 +2440,7 @@ fn describe(failure: &Failure, repository: &Repository) -> String {
             )
         }
         Failure::NoRepository => format!(
-            "There's no backup in {place}. If it's on a USB disk, check that the \
-             disk is plugged in, then try again."
+            "There's no backup in {place}. If it's on a USB disk, check that it's plugged in."
         ),
         Failure::Locked => format!(
             "Another program is using the backup in {place}. Try again in a few \

@@ -428,8 +428,8 @@ impl Client {
             Ok(reply) => parse(&reply),
             // Not a session that ended: the code itself didn't work.
             Err(Error::SignedOut) => Err(Error::Refused(
-                "That code doesn't work. It may have expired or been used already. Make a new \
-                 one in Settings, under Apps and devices, then try again."
+                "That code doesn't work. It may have expired or been used. Make a new one in \
+                 Settings, under Apps and devices."
                     .into(),
             )),
             Err(err) => Err(err),

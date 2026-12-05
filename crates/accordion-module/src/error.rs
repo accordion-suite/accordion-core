@@ -60,15 +60,15 @@ impl ApiError {
     pub fn server_problem() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Accordion ran into a problem on the server. Try again in a moment. \
-             If it keeps happening, ask your admin to check the server log.",
+            "Something went wrong on the server. If it keeps happening, ask your admin to check the \
+             log.",
         )
     }
 
     pub fn not_signed_in() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
-            "You're not signed in, or your session has ended. Sign in, then try again.",
+            "You're signed out. Sign in, then try again.",
         )
     }
 

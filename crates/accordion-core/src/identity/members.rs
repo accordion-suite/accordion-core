@@ -492,7 +492,7 @@ fn check_member_role(role: Role) -> Result<(), Error> {
     }
 }
 
-fn current_user(tx: &Transaction<'_>, id: UserId) -> Result<User, Error> {
+pub(super) fn current_user(tx: &Transaction<'_>, id: UserId) -> Result<User, Error> {
     tx.query_row(
         "SELECT id, username, display_name, role FROM identity_users WHERE id = ?1",
         [id.as_uuid()],

@@ -5,6 +5,7 @@
 
 mod app_code;
 mod app_password;
+mod appearance;
 mod device_setup;
 mod groups;
 pub mod limits;
@@ -16,6 +17,7 @@ mod session;
 
 pub use app_code::{AppCode, MadeAppCode};
 pub use app_password::{AppPassword, AppPasswordSecret, AppPasswordUse, UsingAppPassword};
+pub use appearance::{Appearance, Color, Style};
 pub use device_setup::{DeviceSetup, MadeDeviceSetup, SetupSecret, SetupUse};
 pub use groups::{Group, MAX_GROUP_NAME_LEN};
 pub(crate) use groups::{GroupChange, GroupHook, MEMBERSHIPS, groups_of_sql, members_of, name_of};
@@ -264,6 +266,22 @@ static MIGRATIONS: &[Migration] = &[
 
         INSERT INTO identity_groups (id, name, everyone, created_at)
             VALUES (randomblob(16), 'Everyone', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+    ",
+    },
+    Migration {
+        version: 11,
+        name: "Create each person's style and color",
+        sql: "
+        -- Each person's style and color (decision 36), kept on the account
+        -- so every device draws the same. No row means Bubble and Blue.
+        -- Stored by name, without a check, so a value from a newer server
+        -- reads back as the default instead of failing.
+        CREATE TABLE identity_appearance (
+            user_id BLOB PRIMARY KEY REFERENCES identity_users (id) ON DELETE CASCADE,
+            style TEXT NOT NULL,
+            color TEXT NOT NULL,
+            changed_at TEXT NOT NULL
+        ) STRICT, WITHOUT ROWID;
     ",
     },
 ];

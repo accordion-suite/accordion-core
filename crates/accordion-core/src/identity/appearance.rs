@@ -1,5 +1,6 @@
 //! Each person's style and color (decision 36 in the `accordion` repo's
-//! `docs/decisions`), kept on the account so every device draws the same.
+//! `docs/decisions`) and color vision (decision 38), kept on the account so
+//! every device draws the same.
 //! Light or dark stays with each device, so it isn't here.
 
 use accordion_types::UserId;
@@ -77,52 +78,81 @@ impl Color {
     }
 }
 
-/// A person's style and color.
+/// Which palettes the app draws its own colors from: status, file types,
+/// folder and note colors, code, and people's carets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vision {
+    #[default]
+    Standard,
+    /// Colors that stay apart with color blindness, plus patterns.
+    Friendly,
+}
+
+impl Vision {
+    pub const ALL: [Vision; 2] = [Vision::Standard, Vision::Friendly];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Vision::Standard => "standard",
+            Vision::Friendly => "friendly",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|vision| vision.as_str() == name)
+    }
+}
+
+/// A person's style, color, and color vision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Appearance {
     pub style: Style,
     pub color: Color,
+    pub vision: Vision,
 }
 
 impl Identity {
-    /// The person's style and color. Someone who never chose gets Bubble
-    /// and Blue, and so does a value a newer server stored that this one
-    /// doesn't know.
+    /// The person's style, color, and color vision. Someone who never chose
+    /// gets the defaults, and so does a value a newer server stored that
+    /// this one doesn't know.
     pub async fn appearance(&self, user: UserId) -> Result<Appearance, Error> {
-        let row: Option<(String, String)> = self
+        let row: Option<(String, String, String)> = self
             .db
             .read(move |conn| {
                 conn.query_row(
-                    "SELECT style, color FROM identity_appearance WHERE user_id = ?1",
+                    "SELECT style, color, vision FROM identity_appearance WHERE user_id = ?1",
                     [user.as_uuid()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
             })
             .await?;
         Ok(
-            row.map_or_else(Appearance::default, |(style, color)| Appearance {
+            row.map_or_else(Appearance::default, |(style, color, vision)| Appearance {
                 style: Style::parse(&style).unwrap_or_default(),
                 color: Color::parse(&color).unwrap_or_default(),
+                vision: Vision::parse(&vision).unwrap_or_default(),
             }),
         )
     }
 
-    /// Keeps the person's style and color. It's their own choice, like a
+    /// Keeps the person's style, color, and color vision. It's their own choice, like a
     /// browser setting, so the admin log doesn't record it.
     pub async fn set_appearance(&self, user: UserId, appearance: Appearance) -> Result<(), Error> {
         self.db
             .write(move |tx| {
                 current_user(tx, user)?;
                 tx.execute(
-                    "INSERT INTO identity_appearance (user_id, style, color, changed_at)
-                     VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                    "INSERT INTO identity_appearance (user_id, style, color, vision, changed_at)
+                     VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                      ON CONFLICT (user_id) DO UPDATE
-                     SET style = excluded.style, color = excluded.color, changed_at = excluded.changed_at",
+                     SET style = excluded.style, color = excluded.color,
+                         vision = excluded.vision, changed_at = excluded.changed_at",
                     (
                         user.as_uuid(),
                         appearance.style.as_str(),
                         appearance.color.as_str(),
+                        appearance.vision.as_str(),
                     ),
                 )?;
                 Ok(())
@@ -164,12 +194,14 @@ mod tests {
         let chosen = Appearance {
             style: Style::Slate,
             color: Color::Purple,
+            vision: Vision::Friendly,
         };
         identity.set_appearance(alex, chosen).await.unwrap();
         assert_eq!(identity.appearance(alex).await.unwrap(), chosen);
         let again = Appearance {
             style: Style::Bubble,
             color: Color::Graphite,
+            vision: Vision::Standard,
         };
         identity.set_appearance(alex, again).await.unwrap();
         assert_eq!(identity.appearance(alex).await.unwrap(), again);
@@ -182,8 +214,8 @@ mod tests {
             .db
             .write(move |tx| {
                 tx.execute(
-                    "INSERT INTO identity_appearance (user_id, style, color, changed_at)
-                     VALUES (?1, 'paper', 'teal', '2026-12-05T00:00:00Z')",
+                    "INSERT INTO identity_appearance (user_id, style, color, vision, changed_at)
+                     VALUES (?1, 'paper', 'teal', 'sepia', '2026-12-05T00:00:00Z')",
                     [alex.as_uuid()],
                 )
             })
@@ -192,6 +224,7 @@ mod tests {
         let appearance = identity.appearance(alex).await.unwrap();
         assert_eq!(appearance.style, Style::Bubble);
         assert_eq!(appearance.color, Color::Teal);
+        assert_eq!(appearance.vision, Vision::Standard);
     }
 
     #[tokio::test]
@@ -211,6 +244,9 @@ mod tests {
         }
         for color in Color::ALL {
             assert_eq!(Color::parse(color.as_str()), Some(color));
+        }
+        for vision in Vision::ALL {
+            assert_eq!(Vision::parse(vision.as_str()), Some(vision));
         }
         assert_eq!(Color::parse("Blue"), None);
     }

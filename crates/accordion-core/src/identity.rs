@@ -18,7 +18,7 @@ mod session;
 
 pub use app_code::{AppCode, MadeAppCode};
 pub use app_password::{AppPassword, AppPasswordSecret, AppPasswordUse, UsingAppPassword};
-pub use appearance::{Appearance, Color, Style};
+pub use appearance::{Appearance, Color, Style, Vision};
 pub use device_setup::{DeviceSetup, MadeDeviceSetup, SetupSecret, SetupUse};
 pub use groups::{Group, MAX_GROUP_NAME_LEN};
 pub(crate) use groups::{GroupChange, GroupHook, MEMBERSHIPS, groups_of_sql, members_of, name_of};
@@ -304,6 +304,16 @@ static MIGRATIONS: &[Migration] = &[
             CHECK ((preset IS NULL) = (image IS NOT NULL)),
             CHECK ((image IS NULL) = (media_type IS NULL))
         ) STRICT;
+    ",
+    },
+    Migration {
+        version: 13,
+        name: "Add each person's color vision",
+        sql: "
+        -- Whether the person sees the color-blind friendly palettes
+        -- (decision 38). Stored by name like style and color, so a newer
+        -- server's value reads back as the default.
+        ALTER TABLE identity_appearance ADD COLUMN vision TEXT NOT NULL DEFAULT 'standard';
     ",
     },
 ];

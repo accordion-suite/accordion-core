@@ -391,6 +391,23 @@ impl Identity {
         Ok(ended.len())
     }
 
+    /// Signs out every browser of the user's except `keep`, leaving apps
+    /// syncing. Returns how many ended.
+    pub async fn end_other_browser_sessions(
+        &self,
+        user_id: UserId,
+        keep: SessionId,
+    ) -> Result<usize, Error> {
+        let ended = self
+            .end_sessions_where(
+                "user_id = ?1 AND id != ?2 AND client = 'browser'",
+                (user_id.as_uuid(), keep.as_uuid()),
+                Some(user_id),
+            )
+            .await?;
+        Ok(ended.len())
+    }
+
     /// Signs out every session of the user's. Returns how many ended.
     pub async fn end_all_sessions(&self, user_id: UserId) -> Result<usize, Error> {
         let ended = self
@@ -400,12 +417,29 @@ impl Identity {
     }
 
     /// Deletes expired sessions. Expired sessions already fail every check,
-    /// so this only keeps the table small. Run it from a daily job.
+    /// so this only keeps the table small. [`maintain`](Self::maintain) runs
+    /// it daily.
     pub async fn delete_expired_sessions(&self) -> Result<usize, Error> {
         let ended = self
             .end_sessions_where(concat!("NOT (", not_expired!(), ")"), (), None)
             .await?;
         Ok(ended.len())
+    }
+
+    /// Deletes expired sessions now and then once a day, until `stopped`
+    /// completes.
+    pub async fn maintain(self, stopped: impl Future<Output = ()>) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        let mut stopped = std::pin::pin!(stopped);
+        loop {
+            match self.delete_expired_sessions().await {
+                Ok(deleted) => tracing::debug!(deleted, "deleted expired sessions"),
+                Err(err) => tracing::warn!(%err, "couldn't delete expired sessions"),
+            }
+            if tokio::time::timeout(EVERY, &mut stopped).await.is_ok() {
+                return;
+            }
+        }
     }
 
     /// Announces sessions that ended, so the server can close their open
@@ -810,6 +844,51 @@ mod tests {
         );
         assert_eq!(identity.end_all_sessions(alex.id).await.unwrap(), 1);
         assert_eq!(identity.check_session(this.as_str()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn signing_out_other_browsers_keeps_apps() {
+        let (_dir, identity, alex) = start().await;
+        let (this, this_session) = sign_in(&identity, &alex, Client::Browser).await;
+        let (other, _) = sign_in(&identity, &alex, Client::Browser).await;
+        let (app, _) = sign_in(&identity, &alex, Client::App).await;
+        assert_eq!(
+            identity
+                .end_other_browser_sessions(alex.id, this_session.id)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(identity.check_session(other.as_str()).await.unwrap(), None);
+        for kept in [&this, &app] {
+            assert!(
+                identity
+                    .check_session(kept.as_str())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upkeep_deletes_expired_sessions() {
+        let (_dir, identity, alex) = start().await;
+        let (_, old) = sign_in(&identity, &alex, Client::Browser).await;
+        let (_, kept) = sign_in(&identity, &alex, Client::Browser).await;
+        age(&identity, old.id, "-31 days").await;
+        identity.clone().maintain(async {}).await;
+        let left: i64 = identity
+            .db
+            .read(|conn| {
+                conn.query_row("SELECT count(*) FROM identity_sessions", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, 1);
+        assert_eq!(identity.sessions(alex.id).await.unwrap(), [kept]);
     }
 
     #[tokio::test]

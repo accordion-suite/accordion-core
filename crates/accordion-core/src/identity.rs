@@ -15,6 +15,7 @@ pub mod password;
 mod pictures;
 mod remote_device;
 mod session;
+mod welcome;
 
 pub use app_code::{AppCode, MadeAppCode};
 pub use app_password::{AppPassword, AppPasswordSecret, AppPasswordUse, UsingAppPassword};
@@ -314,6 +315,22 @@ static MIGRATIONS: &[Migration] = &[
         -- (decision 38). Stored by name like style and color, so a newer
         -- server's value reads back as the default.
         ALTER TABLE identity_appearance ADD COLUMN vision TEXT NOT NULL DEFAULT 'standard';
+    ",
+    },
+    Migration {
+        version: 14,
+        name: "Remember who has seen the welcome",
+        sql: "
+        -- Who has seen the web app's welcome (decision 39), so it shows
+        -- once per account rather than once per browser. People who
+        -- already had an account when this arrived know their way around,
+        -- so they count as welcomed.
+        CREATE TABLE identity_welcomed (
+            user_id BLOB PRIMARY KEY REFERENCES identity_users (id) ON DELETE CASCADE,
+            welcomed_at TEXT NOT NULL
+        ) STRICT, WITHOUT ROWID;
+        INSERT INTO identity_welcomed (user_id, welcomed_at)
+            SELECT id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM identity_users;
     ",
     },
 ];

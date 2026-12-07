@@ -112,6 +112,18 @@ static MIGRATIONS: &[Migration] = &[
             'group_deleted', 'group_joined', 'group_left');
     ",
     },
+    Migration {
+        version: 5,
+        name: "Show the server's name in the admin log",
+        sql: "
+        DROP INDEX events_log_admin;
+        CREATE INDEX events_log_admin ON events_log (id) WHERE action IN (
+            'account_created', 'account_changed', 'account_deleted', 'module_changed',
+            'backup_changed', 'backup_restored', 'update_installed', 'retention_changed',
+            'previews_changed', 'sign_in_failed', 'group_created', 'group_renamed',
+            'group_deleted', 'group_joined', 'group_left', 'server_renamed');
+    ",
+    },
 ];
 
 /// The actions the admin log shows. It matches the `events_log_admin`
@@ -119,7 +131,7 @@ static MIGRATIONS: &[Migration] = &[
 const ADMIN_ACTIONS: &str = "'account_created', 'account_changed', 'account_deleted', \
     'module_changed', 'backup_changed', 'backup_restored', 'update_installed', \
     'retention_changed', 'previews_changed', 'sign_in_failed', 'group_created', 'group_renamed', \
-    'group_deleted', 'group_joined', 'group_left'";
+    'group_deleted', 'group_joined', 'group_left', 'server_renamed'";
 
 /// Sign-ins and account changes, which make up someone's own activity log.
 const ACCOUNT_ACTIONS: &str = "'signed_in', 'sign_in_failed', 'signed_out', 'session_ended', \
@@ -366,6 +378,9 @@ pub enum Action {
     GroupJoined,
     /// `other` left a group. Details: `group` and `name`.
     GroupLeft,
+    /// An admin renamed the server, the name people see when they sign in
+    /// (decision 39). Details: `from`, or null if it had none, and `to`.
+    ServerRenamed,
 }
 
 impl Action {
@@ -415,10 +430,11 @@ impl Action {
             Self::GroupDeleted => "group_deleted",
             Self::GroupJoined => "group_joined",
             Self::GroupLeft => "group_left",
+            Self::ServerRenamed => "server_renamed",
         }
     }
 
-    const ALL: [Self; 44] = [
+    const ALL: [Self; 45] = [
         Self::Added,
         Self::Edited,
         Self::Renamed,
@@ -463,6 +479,7 @@ impl Action {
         Self::GroupDeleted,
         Self::GroupJoined,
         Self::GroupLeft,
+        Self::ServerRenamed,
     ];
 
     fn from_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Self> {

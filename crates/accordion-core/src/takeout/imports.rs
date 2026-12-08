@@ -28,6 +28,7 @@ use crate::events::{Action, Actor, Events, NewEvent, Via};
 use crate::live::{self, Hint};
 use crate::sql_now;
 use crate::storage::{self, ContentHash, Dates, Item, ItemKind, MAX_NAME_LEN, Storage};
+use crate::time_zone::TimeZones;
 
 const OWNER: &str = "takeout";
 
@@ -290,6 +291,9 @@ struct Inner {
     importers: Mutex<BTreeMap<&'static str, Arc<dyn Importer>>>,
     wake: Notify,
     batch_bytes: u64,
+    /// The server's time zone, for the dates in reports. Without it, the
+    /// computer's is used.
+    time_zones: Option<TimeZones>,
 }
 
 /// Keeps an importer added until it's dropped, such as when its module is
@@ -333,8 +337,30 @@ impl Imports {
                 importers: Mutex::new(BTreeMap::new()),
                 wake: Notify::new(),
                 batch_bytes: BATCH_BYTES,
+                time_zones: None,
             }),
         })
+    }
+
+    /// The same imports, writing the dates in reports in the server's time
+    /// zone. Call it before anything else.
+    pub fn with_time_zones(self, time_zones: TimeZones) -> Self {
+        let inner = Arc::try_unwrap(self.inner)
+            .unwrap_or_else(|_| panic!("set the time zone before using the imports"));
+        Self {
+            inner: Arc::new(Inner {
+                time_zones: Some(time_zones),
+                ..inner
+            }),
+        }
+    }
+
+    /// The time zone reports' dates are in.
+    fn zone(&self) -> jiff::tz::TimeZone {
+        match &self.inner.time_zones {
+            Some(time_zones) => time_zones.zone(),
+            None => jiff::tz::TimeZone::system(),
+        }
     }
 
     /// The same imports, unpacking `bytes` at a time, for tests that want
@@ -1003,7 +1029,7 @@ impl Imports {
             .await?;
         let text = self.report_text(job, state, error, &started, &lines, dropped);
         let folder = importing.takeout_folder().await?;
-        let date = local_time(&now(), "%Y-%m-%d");
+        let date = local_time(&now(), "%Y-%m-%d", &self.zone());
         let report = importing
             .create_file(
                 folder,
@@ -1024,11 +1050,12 @@ impl Imports {
         lines: &[(String, String)],
         dropped: i64,
     ) -> String {
+        let zone = self.zone();
         let mut text = String::from("# Import from Google Takeout\n\n");
         text.push_str(&format!(
             "Started {}. Ended {}.\n\n",
-            local_time(started, "%B %-d, %Y, %H:%M"),
-            local_time(&now(), "%B %-d, %Y, %H:%M"),
+            local_time(started, "%B %-d, %Y, %H:%M", &zone),
+            local_time(&now(), "%B %-d, %Y, %H:%M", &zone),
         ));
         match state {
             State::Canceled => text.push_str(
@@ -1600,10 +1627,10 @@ fn now() -> String {
 }
 
 /// A time in the database's format, in the server's time zone.
-fn local_time(at: &str, format: &str) -> String {
+fn local_time(at: &str, format: &str, zone: &jiff::tz::TimeZone) -> String {
     match at.parse::<jiff::Timestamp>() {
         Ok(at) => at
-            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .to_zoned_datetime(zone.clone())
             .strftime(format)
             .to_string(),
         Err(_) => at.to_owned(),

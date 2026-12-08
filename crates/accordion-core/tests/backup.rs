@@ -12,6 +12,7 @@ use accordion_core::backup::{
 use accordion_core::db::Database;
 use accordion_core::identity::{Identity, NewUser};
 use accordion_core::storage::Storage;
+use accordion_core::time_zone::TimeZones;
 use accordion_types::Role;
 
 struct Server {
@@ -20,6 +21,7 @@ struct Server {
     disk: tempfile::TempDir,
     storage: Storage,
     backup: Backup,
+    time_zones: TimeZones,
 }
 
 fn restic() -> PathBuf {
@@ -63,6 +65,7 @@ async fn start() -> Server {
             .await
             .unwrap();
     }
+    let time_zones = TimeZones::open(db.clone()).await.unwrap();
     let backup = Backup::open(db, storage.clone(), data.path(), restic())
         .await
         .unwrap();
@@ -71,6 +74,7 @@ async fn start() -> Server {
         disk,
         storage,
         backup,
+        time_zones,
     }
 }
 
@@ -703,13 +707,76 @@ async fn catches_up_on_a_missed_backup() {
             .await;
     };
     let started = tokio::time::Instant::now();
-    server.backup.clone().maintain(backed_up).await;
+    server
+        .backup
+        .clone()
+        .maintain(server.time_zones.clone(), backed_up)
+        .await;
     assert_eq!(started.elapsed().as_secs() / 60, 10);
     assert!(
         server.backup.status().borrow().targets[0]
             .last_good_backup
             .is_some()
     );
+}
+
+/// A server left on UTC ran its 3 a.m. backups at 11 a.m. in Perth.
+/// Choosing the time zone has to move the backup that's already waiting,
+/// not only the ones after it.
+#[tokio::test]
+async fn changing_the_time_zone_or_the_hour_moves_the_next_backup() {
+    let server = start().await;
+    server.time_zones.set("UTC").await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let schedule = tokio::spawn(
+        server
+            .backup
+            .clone()
+            .maintain(server.time_zones.clone(), async {
+                let _ = stopped.await;
+            }),
+    );
+    let mut status = server.backup.status();
+    let mut next = async |after: Option<std::time::SystemTime>| {
+        let wait =
+            status.wait_for(|status| status.next_backup.is_some_and(|next| Some(next) != after));
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+            .await
+            .expect("the schedule didn't change")
+            .unwrap();
+        status.next_backup.unwrap()
+    };
+    // How far apart two times are, to the nearest minute, since each is
+    // worked out from the clock a moment apart.
+    let minutes = |later: std::time::SystemTime, earlier: std::time::SystemTime| {
+        let apart = later.duration_since(earlier).unwrap();
+        (apart.as_secs() + 30) / 60
+    };
+    let in_utc = next(None).await;
+
+    // Perth is 8 hours ahead all year, so its 3 a.m. comes 8 hours before
+    // UTC's, which is the same as 16 hours after the one before.
+    server.time_zones.set("Australia/Perth").await.unwrap();
+    let in_perth = next(Some(in_utc)).await;
+    let moved = if in_perth > in_utc {
+        minutes(in_perth, in_utc)
+    } else {
+        24 * 60 - minutes(in_utc, in_perth)
+    };
+    assert_eq!(moved, 16 * 60);
+
+    // An hour later on the clock is an hour later, or 23 hours sooner.
+    server.backup.set_hour(4).await.unwrap();
+    let at_four = next(Some(in_perth)).await;
+    let moved = if at_four > in_perth {
+        minutes(at_four, in_perth)
+    } else {
+        24 * 60 - minutes(in_perth, at_four)
+    };
+    assert_eq!(moved, 60);
+
+    stop.send(()).unwrap();
+    schedule.await.unwrap();
 }
 
 /// rclone, whose S3 server stands in for a storage provider. Set

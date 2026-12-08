@@ -54,6 +54,7 @@ use tokio::sync::{Mutex, Notify, OwnedMutexGuard, watch};
 
 use crate::db::{self, Database, Migration};
 use crate::storage::{Blob, ContentHash, Storage};
+use crate::time_zone::TimeZones;
 use crate::{random, sql_now, time};
 use rest::Problem;
 pub use rest::RestServer;
@@ -809,6 +810,9 @@ pub struct BackupStatus {
     /// How the last night's work went, since the server started. Updates
     /// install right after it (decision 12 in the suite's docs).
     pub last_nightly: Option<NightlyRun>,
+    /// When the schedule next starts a backup, once [`Backup::maintain`]
+    /// has worked it out. `None` while the night's work runs.
+    pub next_backup: Option<SystemTime>,
 }
 
 /// One night's backup, weekly upkeep, and restore tests, once they're all
@@ -1053,52 +1057,55 @@ impl Backup {
     /// the chosen hour, then any weekly upkeep and monthly restore tests that
     /// are due. If the server was off when a backup was due, one starts soon
     /// after the server does.
-    pub async fn maintain(self, stopped: impl Future<Output = ()>) {
+    ///
+    /// The hour is in `time_zones`' time zone. Changing either one works
+    /// out the wait again, so the next backup isn't left at the old time.
+    pub async fn maintain(self, time_zones: TimeZones, stopped: impl Future<Output = ()>) {
         tokio::pin!(stopped);
+        let mut zone_changes = time_zones.changes();
+        let until_next_backup = || {
+            let hour = self.inner.status.borrow().hour;
+            let now = jiff::Timestamp::now().to_zoned_datetime(time_zones.zone());
+            until_hour(&now, hour)
+        };
         let mut wait = match self.missed_a_backup().await {
             Ok(true) => CATCH_UP,
-            Ok(false) => self.until_next_backup(),
+            Ok(false) => until_next_backup(),
             Err(err) => {
                 tracing::warn!(%err, "couldn't read the backup schedule");
-                self.until_next_backup()
+                until_next_backup()
             }
         };
         loop {
+            let next = SystemTime::now() + wait;
+            self.inner.status.send_if_modified(|status| {
+                let changed = status.next_backup != Some(next);
+                status.next_backup = Some(next);
+                changed
+            });
             tokio::select! {
                 () = &mut stopped => return,
                 () = self.inner.rescheduled.notified() => {
-                    wait = self.until_next_backup();
+                    wait = until_next_backup();
+                    continue;
+                }
+                () = zone_changes.changed() => {
+                    wait = until_next_backup();
                     continue;
                 }
                 () = tokio::time::sleep(wait) => {}
             }
+            self.inner
+                .status
+                .send_modify(|status| status.next_backup = None);
             // Stopping partway stops restic, which leaves each repository
             // usable. Nothing is recorded, so the next start catches up.
             tokio::select! {
                 () = &mut stopped => return,
                 () = self.nightly() => {}
             }
-            wait = self.until_next_backup();
+            wait = until_next_backup();
         }
-    }
-
-    /// How long until the next backup hour, in the server's time zone.
-    fn until_next_backup(&self) -> Duration {
-        let hour = self.inner.status.borrow().hour;
-        let now = jiff::ZonedDateTime::now();
-        let next = |date: jiff::civil::Date| {
-            date.at(hour as i8, 0, 0, 0)
-                .to_zoned_datetime(now.time_zone().clone())
-        };
-        let today = next(now.date());
-        let next = match today {
-            Ok(today) if today > now => Ok(today),
-            _ => now.date().tomorrow().and_then(next),
-        };
-        next.ok()
-            .and_then(|next| Duration::try_from(next.duration_since(&now)).ok())
-            // A day, if the time zone has no such hour.
-            .unwrap_or(Duration::from_secs(24 * 60 * 60))
     }
 
     /// Whether there's somewhere to back up to, and no backup has started
@@ -3026,9 +3033,57 @@ fn latest_outcome(
     .optional()
 }
 
+/// How long from `now` until the clock in `now`'s time zone next reads
+/// `hour`.
+fn until_hour(now: &jiff::ZonedDateTime, hour: u8) -> Duration {
+    let next = |date: jiff::civil::Date| {
+        date.at(hour as i8, 0, 0, 0)
+            .to_zoned_datetime(now.time_zone().clone())
+    };
+    let today = next(now.date());
+    let next = match today {
+        Ok(today) if today > *now => Ok(today),
+        _ => now.date().tomorrow().and_then(next),
+    };
+    next.ok()
+        .and_then(|next| Duration::try_from(next.duration_since(now)).ok())
+        // A day, if the time zone has no such hour.
+        .unwrap_or(Duration::from_secs(24 * 60 * 60))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_backup_hour_is_in_the_time_zone_given() {
+        let hours = |seconds: u64| Duration::from_secs(seconds * 60 * 60);
+        // 6:30 p.m. in Perth, and 10:30 a.m. the same day in UTC.
+        let at: jiff::Timestamp = "2026-12-08T10:30:00Z".parse().unwrap();
+        let zone = |name: &str| jiff::tz::TimeZone::get(name).unwrap();
+
+        let perth = at.to_zoned_datetime(zone("Australia/Perth"));
+        assert_eq!(until_hour(&perth, 3), hours(8) + hours(1) / 2);
+        // The same moment on a server left on UTC is 16.5 hours from 3 a.m.,
+        // which is 11 a.m. in Perth.
+        let utc = at.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        assert_eq!(until_hour(&utc, 3), hours(16) + hours(1) / 2);
+
+        // Later the same day, and the hour it is now means tomorrow's.
+        assert_eq!(until_hour(&perth, 19), hours(1) / 2);
+        assert_eq!(
+            until_hour(&perth, 18),
+            hours(23) + hours(1) / 2,
+            "the hour that's under way already started"
+        );
+
+        // The night clocks go forward in New York, 2 a.m. doesn't exist.
+        // The backup still runs once that night.
+        let before: jiff::Timestamp = "2027-03-14T05:00:00Z".parse().unwrap();
+        let new_york = before.to_zoned_datetime(zone("America/New_York"));
+        let wait = until_hour(&new_york, 2);
+        assert!(wait > Duration::ZERO && wait <= hours(3), "{wait:?}");
+    }
 
     #[tokio::test]
     async fn adding_buckets_keeps_existing_targets_and_their_history() {

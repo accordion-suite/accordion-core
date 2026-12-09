@@ -648,9 +648,9 @@ impl Events {
     /// as `before` to get the next.
     ///
     /// Anyone who can open the item sees its events, including those from
-    /// before they had access. Only the owner sees what's in the trash,
-    /// what was deleted for good, and who it's shared with, apart from
-    /// sharing with the reader themselves.
+    /// before they had access. Only the owner sees what's in the trash and
+    /// what was deleted for good. Only the owner and managers see who it's
+    /// shared with, apart from sharing with the reader themselves.
     pub async fn activity(
         &self,
         reader: UserId,
@@ -662,6 +662,7 @@ impl Events {
             .read(move |conn| {
                 let access = storage::access(conn, reader, id)?.ok_or(Error::NotFound)?;
                 let owner = access == Access::Owner;
+                let manager = access >= Access::Manager;
                 let parent = storage::item_parent(conn, id)?.ok_or(Error::NotFound)?;
                 let my_drive = parent.is_none()
                     && storage::place_of(conn, id)?.as_deref() == Some(storage::MY_DRIVE);
@@ -697,13 +698,21 @@ impl Events {
                         "SELECT {EVENT_COLUMNS} FROM events_log e
                          WHERE e.item_id IN ({inside})
                            AND e.action NOT IN ({PERSONAL_ACTIONS})
-                           AND (?2 OR (e.action NOT IN ({SHARE_ACTIONS}, 'deleted')
-                                       OR e.other_id = ?3))
+                           AND (?2 OR e.other_id = ?3
+                                OR (e.action != 'deleted'
+                                    AND (?6 OR e.action NOT IN ({SHARE_ACTIONS}))))
                            AND (?4 IS NULL OR e.id < ?4)
                          ORDER BY e.id DESC LIMIT ?5"
                     ))?
                     .query_map(
-                        (id.as_uuid(), owner, reader.as_uuid(), before, limit as i64),
+                        (
+                            id.as_uuid(),
+                            owner,
+                            reader.as_uuid(),
+                            before,
+                            limit as i64,
+                            manager,
+                        ),
                         event_from_row,
                     )?
                     .collect::<Result<_, _>>()?;

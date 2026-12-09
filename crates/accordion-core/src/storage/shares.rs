@@ -1,6 +1,10 @@
 //! Sharing: owners give other people access to a file or folder, and core
 //! answers what each person may do with each item (decision 16).
 //!
+//! A manager shares it too, below manager. Only the owner makes managers,
+//! changes or removes their shares, or stops sharing with everyone at once
+//! (decision 35).
+//!
 //! A share on a folder covers everything inside it, including what's added
 //! later. Someone's access to an item is the highest level any share gives
 //! them, on the item or a folder above it. Shared items still belong to the
@@ -39,6 +43,10 @@ pub enum ShareLevel {
     /// Also add, rename, replace, and move items inside the shared folder,
     /// restore versions, and move items to the trash.
     Editor,
+    /// Also share it and stop sharing it with people and groups, below
+    /// manager (decision 35). Only the owner makes someone a manager, or
+    /// changes or removes a manager's share. The trash stays the owner's.
+    Manager,
 }
 
 impl ShareLevel {
@@ -47,6 +55,7 @@ impl ShareLevel {
             Self::Viewer => "viewer",
             Self::Commenter => "commenter",
             Self::Editor => "editor",
+            Self::Manager => "manager",
         }
     }
 
@@ -55,6 +64,7 @@ impl ShareLevel {
             "viewer" => Ok(Self::Viewer),
             "commenter" => Ok(Self::Commenter),
             "editor" => Ok(Self::Editor),
+            "manager" => Ok(Self::Manager),
             other => Err(rusqlite::Error::FromSqlConversionFailure(
                 index,
                 rusqlite::types::Type::Text,
@@ -71,7 +81,9 @@ pub enum Access {
     /// A viewer who may also comment, where there are comments.
     Commenter,
     Editor,
-    /// Everything, including sharing it, and the trash.
+    /// An editor who may also share it, below manager.
+    Manager,
+    /// Everything, including making managers, and the trash.
     Owner,
 }
 
@@ -81,6 +93,7 @@ impl From<ShareLevel> for Access {
             ShareLevel::Viewer => Self::Viewer,
             ShareLevel::Commenter => Self::Commenter,
             ShareLevel::Editor => Self::Editor,
+            ShareLevel::Manager => Self::Manager,
         }
     }
 }
@@ -172,7 +185,8 @@ impl Storage {
     }
 
     /// Gives `with` access to an item and everything inside it, or changes
-    /// the access they have. The caller checks that `by` may share it.
+    /// the access they have. `by` must be its owner, or a manager giving or
+    /// changing a share below manager.
     pub async fn share(
         &self,
         id: ItemId,
@@ -190,6 +204,14 @@ impl Storage {
             .db
             .write(move |tx| {
                 let item = item(tx, id)?.ok_or(Error::NotFound)?;
+                let before = share(tx, id, with)?;
+                check_sharer(
+                    tx,
+                    &item,
+                    by,
+                    before.as_ref().map(|share| share.level),
+                    Some(level),
+                )?;
                 if item.parent.is_none() {
                     return Err(Error::ShareTopFolder);
                 }
@@ -199,7 +221,6 @@ impl Storage {
                 if item.owner == with {
                     return Err(Error::ShareWithOwner);
                 }
-                let before = share(tx, id, with)?;
                 if before.as_ref().is_some_and(|share| share.level == level) {
                     return Ok(before.expect("checked above"));
                 }
@@ -224,19 +245,21 @@ impl Storage {
     }
 
     /// Takes away the access a share on this item gave `with`. They may
-    /// still reach it through a share on a folder above it.
+    /// still reach it through a share on a folder above it. `by` must be its
+    /// owner, or a manager removing a share below manager.
     pub async fn unshare(&self, id: ItemId, with: UserId, by: UserId) -> Result<(), Error> {
         let actor = self.sharer(by);
         self.inner
             .db
             .write(move |tx| {
+                let item = item(tx, id)?.ok_or(Error::NotFound)?;
+                let before = share(tx, id, with)?.map(|share| share.level);
+                check_sharer(tx, &item, by, before, None)?;
                 let removed = tx.execute(
                     "DELETE FROM storage_shares WHERE item_id = ?1 AND user_id = ?2",
                     (id.as_uuid(), with.as_uuid()),
                 )?;
-                if removed > 0
-                    && let Some(item) = item(tx, id)?
-                {
+                if removed > 0 {
                     record(tx, actor, &item, with, Action::Unshared, None)?;
                 }
                 Ok(())
@@ -245,13 +268,20 @@ impl Storage {
     }
 
     /// Stops sharing an item with everyone and every group it's shared with
-    /// directly, and returns the shares it removed.
+    /// directly, and returns the shares it removed. Only its owner may, since
+    /// it removes managers too.
     pub async fn unshare_all(&self, id: ItemId, by: UserId) -> Result<Unshared, Error> {
         let actor = self.sharer(by);
         self.inner
             .db
             .write(move |tx| {
                 let item = item(tx, id)?.ok_or(Error::NotFound)?;
+                if item.owner != by {
+                    return Err(match access(tx, by, id)? {
+                        Some(_) => Error::NotOwner,
+                        None => Error::NotFound,
+                    });
+                }
                 let people = tx
                     .prepare(
                         "DELETE FROM storage_shares WHERE item_id = ?1
@@ -278,8 +308,8 @@ impl Storage {
     }
 
     /// Gives everyone in `group` access to an item and everything inside
-    /// it, or changes the access the group has. The caller checks that `by`
-    /// may share it.
+    /// it, or changes the access the group has. `by` must be its owner, or a
+    /// manager giving or changing a share below manager.
     pub async fn share_with_group(
         &self,
         id: ItemId,
@@ -295,13 +325,20 @@ impl Storage {
                     return Err(identity::Error::GroupNotFound.into());
                 }
                 let item = item(tx, id)?.ok_or(Error::NotFound)?;
+                let before = group_share(tx, id, group)?;
+                check_sharer(
+                    tx,
+                    &item,
+                    by,
+                    before.as_ref().map(|share| share.level),
+                    Some(level),
+                )?;
                 if item.parent.is_none() {
                     return Err(Error::ShareTopFolder);
                 }
                 if !location(tx, id)?.visible {
                     return Err(Error::InTrash);
                 }
-                let before = group_share(tx, id, group)?;
                 if before.as_ref().is_some_and(|share| share.level == level) {
                     return Ok(before.expect("checked above"));
                 }
@@ -327,19 +364,21 @@ impl Storage {
     }
 
     /// Takes away the access a share on this item gave `group`. Its members
-    /// may still reach it another way.
+    /// may still reach it another way. `by` must be its owner, or a manager
+    /// removing a share below manager.
     pub async fn unshare_group(&self, id: ItemId, group: GroupId, by: UserId) -> Result<(), Error> {
         let actor = self.sharer(by);
         self.inner
             .db
             .write(move |tx| {
+                let item = item(tx, id)?.ok_or(Error::NotFound)?;
+                let before = group_share(tx, id, group)?.map(|share| share.level);
+                check_sharer(tx, &item, by, before, None)?;
                 let removed = tx.execute(
                     "DELETE FROM storage_group_shares WHERE item_id = ?1 AND group_id = ?2",
                     (id.as_uuid(), group.as_uuid()),
                 )?;
-                if removed > 0
-                    && let Some(item) = item(tx, id)?
-                {
+                if removed > 0 {
                     record_group(tx, actor, &item, group, Action::Unshared, None)?;
                 }
                 Ok(())
@@ -728,6 +767,30 @@ fn group_reach_changed(
     Ok(())
 }
 
+/// Checks that `by` may change a share on `item` from `before` to `after`,
+/// where `None` is no share. The owner may do anything. A manager may give,
+/// change, and remove shares below manager. Anyone else who can open it gets
+/// [`Error::NotSharer`], and someone who can't gets [`Error::NotFound`].
+fn check_sharer(
+    conn: &Connection,
+    item: &Item,
+    by: UserId,
+    before: Option<ShareLevel>,
+    after: Option<ShareLevel>,
+) -> Result<(), Error> {
+    if item.owner == by {
+        return Ok(());
+    }
+    match access(conn, by, item.id)? {
+        None => Err(Error::NotFound),
+        Some(access) if access < Access::Manager => Err(Error::NotSharer),
+        Some(_) if before == Some(ShareLevel::Manager) || after == Some(ShareLevel::Manager) => {
+            Err(Error::ManagersByOwner)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 pub(crate) fn access(conn: &Connection, user: UserId, id: ItemId) -> Result<Option<Access>, Error> {
     let Some(item) = item(conn, id)? else {
         return Ok(None);
@@ -879,4 +942,93 @@ pub(super) fn roots(conn: &Connection, user: UserId) -> Result<Vec<ItemId>, Erro
         }
     }
     Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{MIGRATIONS, OWNER};
+    use super::*;
+    use crate::db::Database;
+    use crate::identity::{Identity, NewUser};
+    use accordion_types::Role;
+
+    #[tokio::test]
+    async fn the_manager_level_keeps_every_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("accordion.db")).unwrap();
+        let identity = Identity::new(db.clone()).await.unwrap();
+        let mut people = Vec::new();
+        for name in ["alex", "sam"] {
+            let user = identity
+                .create_user(NewUser {
+                    username: name.into(),
+                    display_name: name.into(),
+                    role: Role::User,
+                    password: "correct horse".into(),
+                })
+                .await
+                .unwrap();
+            people.push(user.id);
+        }
+        let (alex, sam) = (people[0], people[1]);
+
+        // Shares as they were before the manager level.
+        events::migrate(&db).await.unwrap();
+        db.migrate(OWNER, &MIGRATIONS[..12]).await.unwrap();
+        let (top, folder) = (ItemId::generate(), ItemId::generate());
+        db.write(move |tx| {
+            tx.execute(
+                "INSERT INTO storage_items
+                 (id, owner_id, parent_id, name, kind, created_at, modified_at, place)
+                 VALUES (?1, ?2, NULL, '', 'folder', 't', 't', 'drive')",
+                (top.as_uuid(), alex.as_uuid()),
+            )?;
+            tx.execute(
+                "INSERT INTO storage_items
+                 (id, owner_id, parent_id, name, kind, created_at, modified_at)
+                 VALUES (?1, ?2, ?3, 'Holiday', 'folder', 't', 't')",
+                (folder.as_uuid(), alex.as_uuid(), top.as_uuid()),
+            )?;
+            tx.execute(
+                "INSERT INTO storage_shares (item_id, user_id, level, shared_by, created_at)
+                 VALUES (?1, ?2, 'commenter', ?3, 't')",
+                (folder.as_uuid(), sam.as_uuid(), alex.as_uuid()),
+            )?;
+            tx.execute(
+                "INSERT INTO storage_group_shares (item_id, group_id, level, shared_by, created_at)
+                 SELECT ?1, id, 'editor', ?2, 't' FROM identity_groups",
+                (folder.as_uuid(), alex.as_uuid()),
+            )
+        })
+        .await
+        .unwrap();
+
+        let storage = Storage::open(db, identity, &dir.path().join("storage"))
+            .await
+            .unwrap();
+        let shares = storage.shares(folder).await.unwrap();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].level, ShareLevel::Commenter);
+        let groups = storage.group_shares(folder).await.unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].level, ShareLevel::Editor);
+        assert_eq!(
+            storage.access(sam, folder).await.unwrap(),
+            Some(Access::Editor)
+        );
+
+        // Both tables take a manager now.
+        storage
+            .share(folder, sam, ShareLevel::Manager, alex)
+            .await
+            .unwrap();
+        storage
+            .share_with_group(folder, groups[0].group, ShareLevel::Manager, alex)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.access(sam, folder).await.unwrap(),
+            Some(Access::Manager)
+        );
+    }
 }

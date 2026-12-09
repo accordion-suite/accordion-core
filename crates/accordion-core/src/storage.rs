@@ -347,6 +347,43 @@ static MIGRATIONS: &[Migration] = &[
         ) STRICT;
     ",
     },
+    Migration {
+        version: 13,
+        name: "Add the manager level to sharing",
+        sql: "
+        -- SQLite can't change a check, so both tables are made again with
+        -- the level above editor (decision 35). Nothing refers to them.
+        CREATE TABLE storage_shares_new (
+            item_id BLOB NOT NULL REFERENCES storage_items (id) ON DELETE CASCADE,
+            user_id BLOB NOT NULL REFERENCES identity_users (id) ON DELETE CASCADE,
+            level TEXT NOT NULL CHECK (level IN ('viewer', 'commenter', 'editor', 'manager')),
+            -- Not a reference, so the record outlives the account.
+            shared_by BLOB NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (item_id, user_id)
+        ) STRICT, WITHOUT ROWID;
+        INSERT INTO storage_shares_new SELECT item_id, user_id, level, shared_by, created_at
+            FROM storage_shares;
+        DROP TABLE storage_shares;
+        ALTER TABLE storage_shares_new RENAME TO storage_shares;
+        CREATE INDEX storage_shares_user ON storage_shares (user_id);
+
+        CREATE TABLE storage_group_shares_new (
+            item_id BLOB NOT NULL REFERENCES storage_items (id) ON DELETE CASCADE,
+            group_id BLOB NOT NULL REFERENCES identity_groups (id) ON DELETE CASCADE,
+            level TEXT NOT NULL CHECK (level IN ('viewer', 'commenter', 'editor', 'manager')),
+            -- Not a reference, so the record outlives the account.
+            shared_by BLOB NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (item_id, group_id)
+        ) STRICT, WITHOUT ROWID;
+        INSERT INTO storage_group_shares_new SELECT item_id, group_id, level, shared_by, created_at
+            FROM storage_group_shares;
+        DROP TABLE storage_group_shares;
+        ALTER TABLE storage_group_shares_new RENAME TO storage_group_shares;
+        CREATE INDEX storage_group_shares_group ON storage_group_shares (group_id);
+    ",
+    },
 ];
 
 /// My Drive's place. Its top folder has an empty name.
@@ -457,6 +494,15 @@ pub enum Error {
 
     #[error("A whole Drive can't be shared. Share a folder inside it instead.")]
     ShareTopFolder,
+
+    #[error("Only the owner or a manager can share this.")]
+    NotSharer,
+
+    #[error("Only the owner can make someone a manager, or change or remove a manager.")]
+    ManagersByOwner,
+
+    #[error("Only the owner can do that.")]
+    NotOwner,
 
     #[error("Trash and versions can be kept for 7, 30, 90, or 365 days. Choose one of those.")]
     InvalidRetention,

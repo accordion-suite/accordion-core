@@ -152,7 +152,8 @@ const ACCOUNT_ACTIONS: &str = "'signed_in', 'sign_in_failed', 'signed_out', 'ses
 
 const SHARE_ACTIONS: &str = "'shared', 'share_changed', 'unshared'";
 /// Notices about an item for one person only, which activity leaves out.
-const PERSONAL_ACTIONS: &str = "'reminder_due', 'import_finished', 'mentioned', 'replied'";
+const PERSONAL_ACTIONS: &str = "'reminder_due', 'import_finished', 'mentioned', 'replied', \
+    'ownership_offered', 'ownership_declined', 'access_requested'";
 
 /// Edits to one file by one person this close together become one event,
 /// and a restore this soon after the same person trashed it undoes it.
@@ -397,6 +398,22 @@ pub enum Action {
     /// An admin chose the server's time zone, which Accordion's schedules
     /// run in. Details: `from`, or null if none had been chosen, and `to`.
     TimeZoneChanged,
+    /// The owner offered an item to `other`, who hears about it and may
+    /// accept it (decision 35). Only `other` hears, and it's never in
+    /// anyone's activity.
+    OwnershipOffered,
+    /// The person offered an item declined it. `other` is the owner who
+    /// offered it, the only one who hears.
+    OwnershipDeclined,
+    /// The person offered an item accepted it, so it's theirs now and in
+    /// their storage. The owner is the new one, and `other` the old one,
+    /// who hears about it. Details: `from` and `to`, the folders it moved
+    /// between.
+    OwnershipTransferred,
+    /// Someone who can't open an item asked for access. The owner and
+    /// whoever manages it hear about it, and it's never in anyone's
+    /// activity. Details: `message`, or null.
+    AccessRequested,
 }
 
 impl Action {
@@ -448,10 +465,14 @@ impl Action {
             Self::GroupLeft => "group_left",
             Self::ServerRenamed => "server_renamed",
             Self::TimeZoneChanged => "time_zone_changed",
+            Self::OwnershipOffered => "ownership_offered",
+            Self::OwnershipDeclined => "ownership_declined",
+            Self::OwnershipTransferred => "ownership_transferred",
+            Self::AccessRequested => "access_requested",
         }
     }
 
-    const ALL: [Self; 46] = [
+    const ALL: [Self; 50] = [
         Self::Added,
         Self::Edited,
         Self::Renamed,
@@ -498,6 +519,10 @@ impl Action {
         Self::GroupLeft,
         Self::ServerRenamed,
         Self::TimeZoneChanged,
+        Self::OwnershipOffered,
+        Self::OwnershipDeclined,
+        Self::OwnershipTransferred,
+        Self::AccessRequested,
     ];
 
     fn from_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Self> {
@@ -1064,11 +1089,22 @@ pub(crate) fn record(conn: &Connection, actor: Actor, event: &NewEvent) -> rusql
                 .collect(),
             None => Vec::new(),
         },
+        // Asking for access tells the owner and whoever manages it.
+        Action::AccessRequested => match event.item {
+            Some(item) => storage::sharers(conn, item).map_err(|err| match err {
+                storage::Error::Database(db::Error::Sqlite(err)) => err,
+                other => rusqlite::Error::ToSqlConversionFailure(Box::new(other)),
+            })?,
+            None => Vec::new(),
+        },
         Action::Shared
         | Action::ShareChanged
         | Action::Mentioned
         | Action::Replied
-        | Action::GroupJoined => event
+        | Action::GroupJoined
+        | Action::OwnershipOffered
+        | Action::OwnershipDeclined
+        | Action::OwnershipTransferred => event
             .other
             .filter(|&other| Some(other) != actor.user)
             .into_iter()
@@ -1111,7 +1147,13 @@ fn hint(conn: &Connection, event: &NewEvent) -> rusqlite::Result<()> {
     // and only rings one person's bell.
     if matches!(
         event.action,
-        Action::ReminderDue | Action::ImportFinished | Action::Mentioned | Action::Replied
+        Action::ReminderDue
+            | Action::ImportFinished
+            | Action::Mentioned
+            | Action::Replied
+            | Action::OwnershipOffered
+            | Action::OwnershipDeclined
+            | Action::AccessRequested
     ) {
         return Ok(());
     }
@@ -1152,10 +1194,16 @@ fn hint(conn: &Connection, event: &NewEvent) -> rusqlite::Result<()> {
     for id in changed {
         db::hint(Hint::item(live::DRIVE_ACTIVITY, id));
     }
-    if let (Action::Shared | Action::ShareChanged | Action::Unshared, Some(other)) =
-        (event.action, event.other)
+    if let (
+        Action::Shared | Action::ShareChanged | Action::Unshared | Action::OwnershipTransferred,
+        Some(other),
+    ) = (event.action, event.other)
     {
         db::hint(Hint::person(live::DRIVE_SHARED, other));
+    }
+    // What the new owner accepted leaves their Shared with me.
+    if let (Action::OwnershipTransferred, Some(owner)) = (event.action, event.owner) {
+        db::hint(Hint::person(live::DRIVE_SHARED, owner));
     }
     if let Some(group) = event.group() {
         let people = crate::identity::members_of(conn, group)?;
@@ -1274,6 +1322,22 @@ pub(crate) fn forget_person(conn: &Connection, user: UserId) -> rusqlite::Result
 
 /// Gives the events about one person's items to another, when the first
 /// person's files are given to them.
+/// Gives the events about `items` to their new owner, `to`, whose activity
+/// they're in now.
+pub(crate) fn change_items_owner(
+    conn: &Connection,
+    items: &[ItemId],
+    to: UserId,
+) -> rusqlite::Result<()> {
+    let mut statement = conn.prepare_cached(
+        "UPDATE events_log SET owner_id = ?2 WHERE item_id = ?1 AND owner_id IS NOT NULL",
+    )?;
+    for item in items {
+        statement.execute((item.as_uuid(), to.as_uuid()))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn change_owner(conn: &Connection, from: UserId, to: UserId) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE events_log SET owner_id = ?2 WHERE owner_id = ?1",

@@ -22,6 +22,7 @@
 pub mod blobs;
 mod changes;
 mod shares;
+mod transfers;
 mod upkeep;
 mod uploads;
 mod view;
@@ -31,6 +32,8 @@ pub(crate) use changes::forget_cursors;
 pub use changes::{Changes, PAGE as SYNC_PAGE, SyncChange, SyncItem, SyncPage, SyncStart};
 pub use shares::{Access, GroupShare, Share, ShareEvent, ShareLevel, Shared, SharedOut, Unshared};
 pub(crate) use shares::{access, people_with_access};
+pub(crate) use transfers::sharers;
+pub use transfers::{AccessRequest, MAX_REQUEST_MESSAGE, Offer};
 pub use upkeep::{Checked, Cleaned, Damage, Purged, RETENTION_CHOICES, Retention, StorageStatus};
 pub use uploads::Upload;
 
@@ -384,6 +387,31 @@ static MIGRATIONS: &[Migration] = &[
         CREATE INDEX storage_group_shares_group ON storage_group_shares (group_id);
     ",
     },
+    Migration {
+        version: 14,
+        name: "Add ownership offers and requests for access",
+        sql: "
+        -- An owner's offer to give an item to someone (decision 35). An
+        -- item has one at a time.
+        CREATE TABLE storage_ownership_offers (
+            item_id BLOB PRIMARY KEY REFERENCES storage_items (id) ON DELETE CASCADE,
+            from_id BLOB NOT NULL REFERENCES identity_users (id) ON DELETE CASCADE,
+            to_id BLOB NOT NULL REFERENCES identity_users (id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL
+        ) STRICT, WITHOUT ROWID;
+        CREATE INDEX storage_ownership_offers_to ON storage_ownership_offers (to_id);
+
+        -- Someone asking for access to an item they can't open, until the
+        -- owner or a manager answers.
+        CREATE TABLE storage_access_requests (
+            item_id BLOB NOT NULL REFERENCES storage_items (id) ON DELETE CASCADE,
+            user_id BLOB NOT NULL REFERENCES identity_users (id) ON DELETE CASCADE,
+            message TEXT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (item_id, user_id)
+        ) STRICT, WITHOUT ROWID;
+    ",
+    },
 ];
 
 /// My Drive's place. Its top folder has an empty name.
@@ -503,6 +531,18 @@ pub enum Error {
 
     #[error("Only the owner can do that.")]
     NotOwner,
+
+    #[error("Share it with them first, then make them the owner.")]
+    OfferNeedsShare,
+
+    #[error("Guests can't own files. Choose someone else.")]
+    GuestOwner,
+
+    #[error("That offer isn't waiting anymore. The owner may have canceled it.")]
+    NoOffer,
+
+    #[error("Messages can be up to {MAX_REQUEST_MESSAGE} characters long.")]
+    MessageTooLong,
 
     #[error("Trash and versions can be kept for 7, 30, 90, or 365 days. Choose one of those.")]
     InvalidRetention,
@@ -2026,6 +2066,16 @@ impl Storage {
                     ),
                     [id.as_uuid()],
                 )?;
+                // Offers of it, or of anything inside it, are canceled.
+                tx.execute(
+                    "WITH RECURSIVE down (id) AS (
+                         SELECT ?1
+                         UNION ALL
+                         SELECT i.id FROM storage_items i JOIN down ON i.parent_id = down.id
+                     )
+                     DELETE FROM storage_ownership_offers WHERE item_id IN (SELECT id FROM down)",
+                    [id.as_uuid()],
+                )?;
                 record(tx, actor, NewEvent::about(Action::Trashed, id, item.owner))?;
                 item_or_missing(tx, id)
             })
@@ -2295,23 +2345,7 @@ impl Storage {
                         for (top, place, top_name) in &tops {
                             let their_top = match top_in(tx, to, place)? {
                                 Some(top) => top,
-                                None => {
-                                    let id = ItemId::generate();
-                                    tx.execute(
-                                        concat!(
-                                            "INSERT INTO storage_items (id, owner_id, parent_id,
-                                                 name, kind, created_at, modified_at, place)
-                                             VALUES (?1, ?2, NULL, ?3, 'folder', ",
-                                            sql_now!(),
-                                            ", ",
-                                            sql_now!(),
-                                            ", ?4)"
-                                        ),
-                                        (id.as_uuid(), to.as_uuid(), top_name, place),
-                                    )?;
-                                    changes::note(tx, id, [(to, true)])?;
-                                    id
-                                }
+                                None => insert_top(tx, to, place, top_name)?,
                             };
                             let id = ItemId::generate();
                             let name = free_name(tx, their_top, &wanted)?;
@@ -2915,6 +2949,26 @@ fn tops(conn: &Connection, owner: UserId) -> Result<Vec<ItemId>, Error> {
         )?
         .query_map([owner.as_uuid()], |row| Ok(ItemId::from_uuid(row.get(0)?)))?
         .collect::<Result<_, _>>()?)
+}
+
+/// Makes `owner`'s top folder in `place`, named `name`, for a move into a
+/// place they hadn't opened yet.
+fn insert_top(conn: &Connection, owner: UserId, place: &str, name: &str) -> Result<ItemId, Error> {
+    let id = ItemId::generate();
+    conn.execute(
+        concat!(
+            "INSERT INTO storage_items
+             (id, owner_id, parent_id, name, kind, created_at, modified_at, place)
+             VALUES (?1, ?2, NULL, ?3, 'folder', ",
+            sql_now!(),
+            ", ",
+            sql_now!(),
+            ", ?4)"
+        ),
+        (id.as_uuid(), owner.as_uuid(), name, place),
+    )?;
+    changes::note(conn, id, [(owner, true)])?;
+    Ok(id)
 }
 
 /// `owner`'s top folder in `place`, if they have one.

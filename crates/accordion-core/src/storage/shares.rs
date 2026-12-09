@@ -59,7 +59,7 @@ impl ShareLevel {
         }
     }
 
-    fn from_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Self> {
+    pub(super) fn from_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Self> {
         match row.get_ref(index)?.as_str()? {
             "viewer" => Ok(Self::Viewer),
             "commenter" => Ok(Self::Commenter),
@@ -233,6 +233,11 @@ impl Storage {
                     ),
                     (id.as_uuid(), with.as_uuid(), level.as_str(), by.as_uuid()),
                 )?;
+                // Sharing it answers their request for access.
+                tx.execute(
+                    "DELETE FROM storage_access_requests WHERE item_id = ?1 AND user_id = ?2",
+                    (id.as_uuid(), with.as_uuid()),
+                )?;
                 let action = if before.is_some() {
                     Action::ShareChanged
                 } else {
@@ -262,6 +267,11 @@ impl Storage {
                 if removed > 0 {
                     record(tx, actor, &item, with, Action::Unshared, None)?;
                 }
+                // An offer needs the share, so it goes with it.
+                tx.execute(
+                    "DELETE FROM storage_ownership_offers WHERE item_id = ?1 AND to_id = ?2",
+                    (id.as_uuid(), with.as_uuid()),
+                )?;
                 Ok(())
             })
             .await
@@ -292,6 +302,10 @@ impl Storage {
                 for share in &people {
                     record(tx, actor, &item, share.user, Action::Unshared, None)?;
                 }
+                tx.execute(
+                    "DELETE FROM storage_ownership_offers WHERE item_id = ?1",
+                    [id.as_uuid()],
+                )?;
                 let groups = tx
                     .prepare(
                         "DELETE FROM storage_group_shares WHERE item_id = ?1
@@ -641,7 +655,11 @@ fn group_share_from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<GroupSh
     })
 }
 
-fn group_share(conn: &Connection, id: ItemId, group: GroupId) -> Result<Option<GroupShare>, Error> {
+pub(super) fn group_share(
+    conn: &Connection,
+    id: ItemId,
+    group: GroupId,
+) -> Result<Option<GroupShare>, Error> {
     Ok(conn
         .query_row(
             &format!(
@@ -664,7 +682,7 @@ fn share_from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<Share> {
     })
 }
 
-fn share(conn: &Connection, id: ItemId, with: UserId) -> Result<Option<Share>, Error> {
+pub(super) fn share(conn: &Connection, id: ItemId, with: UserId) -> Result<Option<Share>, Error> {
     Ok(conn
         .query_row(
             &format!(
@@ -771,7 +789,7 @@ fn group_reach_changed(
 /// where `None` is no share. The owner may do anything. A manager may give,
 /// change, and remove shares below manager. Anyone else who can open it gets
 /// [`Error::NotSharer`], and someone who can't gets [`Error::NotFound`].
-fn check_sharer(
+pub(super) fn check_sharer(
     conn: &Connection,
     item: &Item,
     by: UserId,

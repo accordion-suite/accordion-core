@@ -134,8 +134,10 @@ impl From<storage::Error> for ApiError {
         use storage::Error::*;
         let status = match err {
             InvalidName | InvalidVersionName | GiveToSelf | ShareWithOwner | ShareTopFolder
-            | InvalidRetention => StatusCode::BAD_REQUEST,
-            NotFound | UserNotFound | UploadNotFound | UnknownPlace(_) => StatusCode::NOT_FOUND,
+            | InvalidRetention | GuestOwner | MessageTooLong => StatusCode::BAD_REQUEST,
+            NotFound | UserNotFound | UploadNotFound | UnknownPlace(_) | NoOffer => {
+                StatusCode::NOT_FOUND
+            }
             NameTaken { .. }
             | NotAFolder
             | NotAFile
@@ -145,7 +147,8 @@ impl From<storage::Error> for ApiError {
             | InTrash
             | NotInTrash
             | UploadOffset { .. }
-            | UploadIncomplete { .. } => StatusCode::CONFLICT,
+            | UploadIncomplete { .. }
+            | OfferNeedsShare => StatusCode::CONFLICT,
             NotSharer | ManagersByOwner | NotOwner => StatusCode::FORBIDDEN,
             Changed => StatusCode::PRECONDITION_FAILED,
             // The cursor is gone, so the device lists everything again.

@@ -17,26 +17,34 @@
 //! Word, Excel, PowerPoint, and OpenDocument files. Older Office files are
 //! read from the PDF preview LibreOffice makes for their thumbnails.
 //!
+//! Scans and pictures, which have no text of their own, wait for OCR
+//! ([`ocr`]) in a queue of their own behind the rest.
+//!
 //! The first [`MAX_TEXT`] bytes of each file's text are kept.
 
+pub mod ocr;
 pub mod office;
+
+pub use ocr::{LANGUAGES, Language, OcrState, OcrStatus};
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use accordion_sandbox::{Job, Limits, Sandbox};
 use rusqlite::{OptionalExtension, Row};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 
 use crate::db::{self, Database, Migration};
 use crate::html;
 use crate::sql_now;
 use crate::storage::{ContentHash, Storage};
 use crate::thumbnails::{self, Kind, Thumbnails};
+use crate::transcripts::Download;
 
 const OWNER: &str = "texts";
 
@@ -86,6 +94,40 @@ static MIGRATIONS: &[Migration] = &[
         WHERE i.name LIKE '%.htm' OR i.name LIKE '%.html' OR i.name LIKE '%.xhtml');
 ",
     },
+    Migration {
+        version: 4,
+        name: "Read words in scans and pictures",
+        sql: "
+    -- A new state, ocr: waiting to be read by OCR (decision 42). SQLite
+    -- can't change a check, so the table is made again.
+    CREATE TABLE texts_new (
+        hash BLOB PRIMARY KEY CHECK (length(hash) = 32),
+        state TEXT NOT NULL CHECK (state IN ('ready', 'none', 'failed', 'ocr')),
+        worker INTEGER NOT NULL,
+        reason TEXT,
+        made_at TEXT NOT NULL,
+        -- The languages OCR read the file in, such as eng+fra, or none if
+        -- the text is the file's own. A file read in languages that are no
+        -- longer chosen waits to be read again, keeping its words meanwhile.
+        languages TEXT
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO texts_new (hash, state, worker, reason, made_at)
+        SELECT hash, state, worker, reason, made_at FROM texts;
+    DROP TABLE texts;
+    ALTER TABLE texts_new RENAME TO texts;
+    CREATE INDEX texts_failed ON texts (state) WHERE state = 'failed';
+    CREATE INDEX texts_waiting_for_ocr ON texts (state) WHERE state = 'ocr';
+    CREATE INDEX texts_read_by_ocr ON texts (languages) WHERE languages IS NOT NULL;
+
+    -- The OCR setting. Without a row, it's on in English.
+    CREATE TABLE texts_ocr (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        turned_on INTEGER NOT NULL CHECK (turned_on IN (0, 1)),
+        -- Tesseract's codes, joined by +, such as eng+fra.
+        languages TEXT NOT NULL
+    ) STRICT;
+",
+    },
 ];
 
 const INDEX_OWNER: &str = "index";
@@ -109,8 +151,8 @@ static INDEX_MIGRATIONS: &[Migration] = &[Migration {
 }];
 
 /// The version of what reads text. Raise it when it can read files it
-/// couldn't before, so they get another try.
-pub const WORKER: u32 = 1;
+/// couldn't before, so they get another try. 2 reads scans and pictures.
+pub const WORKER: u32 = 2;
 
 /// The most text kept from each file, about 500 pages.
 pub const MAX_TEXT: usize = 1024 * 1024;
@@ -146,7 +188,7 @@ const MARK_END: char = '\u{2}';
 const SNIPPET_WORDS: u32 = 16;
 
 /// The programs that read text.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Tools {
     /// The program that answers `sandbox` and [`office::COMMAND`]: the
     /// server itself.
@@ -155,6 +197,30 @@ pub struct Tools {
     /// (decision 29). Without it, the server runs them itself.
     pub workers: Option<accordion_sandbox::Workers>,
     pub pdftotext: PathBuf,
+    /// For OCR: poppler's page counter and drawer, libvips, and Tesseract.
+    pub pdfinfo: PathBuf,
+    pub pdftoppm: PathBuf,
+    pub vips: PathBuf,
+    pub tesseract: PathBuf,
+    /// Tesseract's own folders of languages, whose files are copied
+    /// rather than downloaded when they're the same.
+    pub tessdata: Vec<PathBuf>,
+    /// Downloads the languages that aren't there. Without it, as in tests,
+    /// only those are read.
+    pub download: Option<Arc<dyn Download>>,
+    /// The folder of language files, usually [`ocr::LANGUAGES_URL`].
+    pub ocr_url: String,
+}
+
+impl std::fmt::Debug for Tools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tools")
+            .field("launcher", &self.launcher)
+            .field("pdftotext", &self.pdftotext)
+            .field("tesseract", &self.tesseract)
+            .field("ocr_url", &self.ocr_url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Tools {
@@ -165,6 +231,17 @@ impl Tools {
             launcher: launcher.into(),
             workers: None,
             pdftotext: "/usr/bin/pdftotext".into(),
+            pdfinfo: "/usr/bin/pdfinfo".into(),
+            pdftoppm: "/usr/bin/pdftoppm".into(),
+            vips: "/usr/bin/vips".into(),
+            tesseract: "/usr/bin/tesseract".into(),
+            // Debian 12 and Ubuntu 24.04 and later, then Ubuntu 22.04.
+            tessdata: vec![
+                "/usr/share/tesseract-ocr/5/tessdata".into(),
+                "/usr/share/tesseract-ocr/4.00/tessdata".into(),
+            ],
+            download: None,
+            ocr_url: ocr::LANGUAGES_URL.to_owned(),
         }
     }
 }
@@ -196,6 +273,15 @@ pub enum Error {
 
     #[error("Accordion couldn't open its search index: {0}")]
     Io(#[from] io::Error),
+
+    #[error("Accordion doesn't know the language \"{0}\".")]
+    UnknownLanguage(String),
+
+    #[error("Choose at least one language.")]
+    NoLanguages,
+
+    #[error("Choose at most {} languages.", ocr::MAX_LANGUAGES)]
+    TooManyLanguages,
 }
 
 /// What a search looks for: words and phrases, as someone typed them.
@@ -335,6 +421,17 @@ struct Inner {
     tools: Tools,
     sandbox: Sandbox,
     status: watch::Sender<TextStatus>,
+    /// The OCR setting and how it's doing.
+    ocr: watch::Sender<OcrStatus>,
+    /// `cache/ocr/`, the chosen languages' files.
+    ocr_dir: PathBuf,
+    /// `cache/ocr-partial/`, for pictures on their way to Tesseract.
+    scratch: PathBuf,
+    /// Counts changes to the OCR setting, so preparing languages that are
+    /// no longer chosen doesn't finish as if they were.
+    choice: AtomicU64,
+    /// One change to the OCR setting at a time.
+    choosing: Mutex<()>,
 }
 
 /// What became of one file.
@@ -343,6 +440,8 @@ enum Outcome {
     Ready(String),
     None(&'static str),
     Failed(String),
+    /// It has no text of its own, so it waits for OCR.
+    Ocr,
 }
 
 impl Texts {
@@ -398,6 +497,30 @@ impl Texts {
         if let Some(reason) = &unavailable {
             tracing::warn!("only plain text is searched: {reason}");
         }
+        let ocr_dir = cache.join("ocr");
+        let scratch = cache.join("ocr-partial");
+        std::fs::create_dir_all(&ocr_dir)?;
+        std::fs::create_dir_all(&scratch)?;
+        let setting = ocr::read_setting(&db).await?;
+        let ocr_unavailable = ocr::unavailable(&tools, unavailable.as_ref());
+        if let (true, Some(reason)) = (setting.on, &ocr_unavailable) {
+            tracing::info!("words in scans and pictures aren't searched: {reason}");
+        }
+        let ocr = OcrStatus {
+            on: setting.on,
+            // Checked once the server runs it.
+            state: if setting.on {
+                OcrState::Preparing {
+                    done: 0,
+                    total: setting.languages.iter().map(|language| language.size).sum(),
+                }
+            } else {
+                OcrState::Off
+            },
+            languages: setting.languages,
+            unavailable: ocr_unavailable,
+            waiting: 0,
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -410,6 +533,11 @@ impl Texts {
                     unavailable,
                     ..TextStatus::default()
                 }),
+                ocr: watch::Sender::new(ocr),
+                ocr_dir,
+                scratch,
+                choice: AtomicU64::new(0),
+                choosing: Mutex::new(()),
             }),
         })
     }
@@ -425,12 +553,22 @@ impl Texts {
         let mut saved = self.inner.storage.saved();
         // Older Office files wait for their previews.
         let mut previews = self.inner.thumbnails.status();
+        let mut ocr = self.inner.ocr.subscribe();
         let mut tidied_at: Option<tokio::time::Instant> = None;
+        // The chosen languages are checked, and had if they're missing,
+        // such as after a restore.
+        let preparing = {
+            let this = self.clone();
+            let choice = self.inner.choice.load(std::sync::atomic::Ordering::SeqCst);
+            AbortOnDrop(tokio::spawn(async move { this.prepare(choice).await }))
+        };
+        let _preparing = preparing;
         loop {
             // Before looking, so a file saved after the look wakes the
             // worker below.
             saved.mark_unchanged();
             previews.mark_unchanged();
+            ocr.mark_unchanged();
             if tidied_at.is_none_or(|at| at.elapsed() >= TIDY_EVERY) {
                 let result = self.tidy().await;
                 self.note(result.err());
@@ -450,16 +588,35 @@ impl Texts {
                     () = &mut stopped => return,
                     outcome = self.read(*hash) => outcome,
                 };
-                let result = self.record(*hash, outcome).await;
+                let result = self.record(*hash, outcome, None).await;
                 self.note(result.err());
+            }
+            // Then one scan or picture, once nothing else is waiting, so
+            // new files' text never waits behind a folder of photos.
+            let mut recognized = false;
+            if waiting.is_empty() && self.inner.ocr.borrow().is_ready() {
+                match self.next_for_ocr().await {
+                    Ok(Some(hash)) => {
+                        let (outcome, languages) = tokio::select! {
+                            () = &mut stopped => return,
+                            read = self.recognize(hash) => read,
+                        };
+                        recognized = !matches!(outcome, Outcome::Ocr);
+                        let result = self.record(hash, outcome, Some(languages)).await;
+                        self.note(result.err());
+                    }
+                    Ok(None) => {}
+                    Err(err) => self.note(Some(err)),
+                }
             }
             let result = self.count().await;
             self.note(result.err());
-            if waiting.is_empty() {
+            if waiting.is_empty() && !recognized {
                 tokio::select! {
                     () = &mut stopped => return,
                     _ = saved.changed() => {}
                     _ = previews.changed() => {}
+                    _ = ocr.changed() => {}
                     () = tokio::time::sleep(TIDY_EVERY) => {}
                 }
             }
@@ -472,7 +629,7 @@ impl Texts {
     pub async fn make_now(&self, hash: ContentHash) -> Result<bool, Error> {
         let outcome = self.read(hash).await;
         let ready = matches!(outcome, Outcome::Ready(_));
-        self.record(hash, outcome).await?;
+        self.record(hash, outcome, None).await?;
         Ok(ready)
     }
 
@@ -591,22 +748,37 @@ impl Texts {
     }
 
     async fn count(&self) -> Result<(), Error> {
-        let (waiting, failed) = self
+        let languages = self.inner.ocr.borrow().key();
+        let (waiting, failed, ocr_waiting) = self
             .inner
             .db
-            .read(|conn| {
+            .read(move |conn| {
                 conn.query_row(
                     &format!(
                         "SELECT
                            (SELECT count(*) FROM storage_blobs b WHERE {WAITING}),
-                           (SELECT count(*) FROM texts WHERE state = 'failed')"
+                           (SELECT count(*) FROM texts WHERE state = 'failed'),
+                           (SELECT count(*) FROM texts WHERE state = 'ocr')
+                           + (SELECT count(*) FROM texts
+                              WHERE languages IS NOT NULL AND languages != ?1 AND state != 'ocr')"
                     ),
-                    [],
-                    |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+                    [&languages],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)? as u64,
+                            row.get::<_, i64>(1)? as u64,
+                            row.get::<_, i64>(2)? as u64,
+                        ))
+                    },
                 )
                 .map_err(Error::from)
             })
             .await?;
+        self.inner.ocr.send_if_modified(|status| {
+            let changed = status.waiting != ocr_waiting;
+            status.waiting = ocr_waiting;
+            changed
+        });
         let documents = self.inner.thumbnails.status().borrow().documents.clone();
         self.inner.status.send_if_modified(|status| {
             let changed =
@@ -619,7 +791,19 @@ impl Texts {
         Ok(())
     }
 
-    async fn record(&self, hash: ContentHash, outcome: Outcome) -> Result<(), Error> {
+    /// Keeps what came of reading the contents with `hash`, read by OCR
+    /// in `languages` if they're given.
+    async fn record(
+        &self,
+        hash: ContentHash,
+        outcome: Outcome,
+        languages: Option<String>,
+    ) -> Result<(), Error> {
+        // Words read before, such as in other languages, go if there are
+        // none now.
+        if matches!(outcome, Outcome::None(_) | Outcome::Failed(_)) {
+            self.forget(vec![hash]).await?;
+        }
         let (state, reason) = match outcome {
             Outcome::Ready(text) => {
                 // The index first, so the text is there before it's said
@@ -652,27 +836,33 @@ impl Texts {
                 tracing::info!(contents = %hash, %problem, "couldn't read a file's text");
                 ("failed", Some(problem))
             }
+            Outcome::Ocr => ("ocr", None),
         };
         self.inner
             .db
             .write(move |tx| {
                 tx.execute(
                     concat!(
-                        "INSERT INTO texts (hash, state, worker, reason, made_at)
+                        "INSERT INTO texts (hash, state, worker, reason, made_at, languages)
                          VALUES (?1, ?2, ?3, ?4, ",
                         sql_now!(),
-                        ") ON CONFLICT (hash) DO UPDATE SET
+                        ", ?5) ON CONFLICT (hash) DO UPDATE SET
                              state = excluded.state, worker = excluded.worker,
-                             reason = excluded.reason, made_at = excluded.made_at"
+                             reason = excluded.reason, made_at = excluded.made_at,
+                             languages = CASE WHEN excluded.state = 'ocr' THEN texts.languages
+                                              ELSE excluded.languages END"
                     ),
-                    (&hash.0[..], state, WORKER, reason),
+                    (&hash.0[..], state, WORKER, reason, &languages),
                 )
+                // Read in languages that changed meanwhile, it's waiting
+                // again, as next_for_ocr sees.
             })
             .await?;
         Ok(())
     }
 
-    /// Lets older Office files whose previews are ready be read.
+    /// Lets older Office files and DjVu scans whose previews are ready be
+    /// read, and pictures whose viewer picture may be made.
     async fn previews_made(&self) -> Result<(), Error> {
         self.inner
             .db
@@ -682,6 +872,12 @@ impl Texts {
                      WHERE state = 'none' AND reason = ?1
                        AND hash IN (SELECT hash FROM thumbnails WHERE state = 'ready')",
                     [NO_PREVIEW],
+                )?;
+                tx.execute(
+                    "UPDATE texts SET state = 'ocr', reason = NULL
+                     WHERE state = 'none' AND reason = ?1
+                       AND hash IN (SELECT hash FROM thumbnails WHERE state = 'ready')",
+                    [ocr::NO_PICTURE],
                 )
             })
             .await?;
@@ -694,38 +890,51 @@ impl Texts {
             .inner
             .db
             .write(|tx| {
+                // Contents waiting to be read again by OCR still have words.
                 tx.prepare(
                     "DELETE FROM texts
                      WHERE NOT EXISTS (SELECT 1 FROM storage_blobs b WHERE b.hash = texts.hash)
-                     RETURNING hash, state",
+                     RETURNING hash, state, languages IS NOT NULL",
                 )?
-                .query_map([], |row| Ok((hash(row, 0)?, row.get::<_, String>(1)?)))?
+                .query_map([], |row| {
+                    Ok((
+                        hash(row, 0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                })?
                 .filter_map(|row| match row {
-                    Ok((hash, state)) => (state == "ready").then_some(Ok(hash)),
+                    Ok((hash, state, read)) => (state == "ready" || read).then_some(Ok(hash)),
                     Err(err) => Some(Err(err)),
                 })
                 .collect::<Result<Vec<_>, _>>()
             })
             .await?;
-        if !gone.is_empty() {
-            self.inner
-                .index
-                .write(move |tx| {
-                    let mut find = tx.prepare("SELECT id FROM contents WHERE hash = ?1")?;
-                    for hash in &gone {
-                        let Some(id) = find
-                            .query_row([&hash.0[..]], |row| row.get::<_, i64>(0))
-                            .optional()?
-                        else {
-                            continue;
-                        };
-                        tx.execute("DELETE FROM words WHERE rowid = ?1", [id])?;
-                        tx.execute("DELETE FROM contents WHERE id = ?1", [id])?;
-                    }
-                    Ok::<_, rusqlite::Error>(())
-                })
-                .await?;
+        self.forget(gone).await
+    }
+
+    /// Removes the words of `hashes` from the index.
+    async fn forget(&self, hashes: Vec<ContentHash>) -> Result<(), Error> {
+        if hashes.is_empty() {
+            return Ok(());
         }
+        self.inner
+            .index
+            .write(move |tx| {
+                let mut find = tx.prepare("SELECT id FROM contents WHERE hash = ?1")?;
+                for hash in &hashes {
+                    let Some(id) = find
+                        .query_row([&hash.0[..]], |row| row.get::<_, i64>(0))
+                        .optional()?
+                    else {
+                        continue;
+                    };
+                    tx.execute("DELETE FROM words WHERE rowid = ?1", [id])?;
+                    tx.execute("DELETE FROM contents WHERE id = ?1", [id])?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .await?;
         Ok(())
     }
 
@@ -796,6 +1005,13 @@ impl Texts {
                 Some(preview) => self.pdf(&preview.path).await,
                 None => return Outcome::None(NO_PREVIEW),
             },
+            // A DjVu book's preview is a PDF of pictures of its pages.
+            Some(Kind::Djvu) => match self.inner.thumbnails.preview(hash) {
+                Some(_) => return Outcome::Ocr,
+                None => return Outcome::None(NO_PREVIEW),
+            },
+            Some(Kind::Image) => return Outcome::Ocr,
+            Some(kind) if ocr::is_picture(kind) => return Outcome::Ocr,
             _ => return Outcome::None("not a kind of file with text"),
         };
         match text {
@@ -803,7 +1019,11 @@ impl Texts {
                 let text = clean(&text);
                 if text.trim().is_empty() {
                     // Such as a scanned PDF, which has only pictures.
-                    Outcome::None("no text in it")
+                    if kind == Some(Kind::Pdf) {
+                        Outcome::Ocr
+                    } else {
+                        Outcome::None("no text in it")
+                    }
                 } else {
                     Outcome::Ready(text)
                 }
@@ -978,6 +1198,15 @@ fn pieces(line: &str) -> Vec<Piece> {
         pieces.push(Piece { text, matched });
     }
     pieces
+}
+
+/// Stops a task when the service stops.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 fn hash(row: &Row<'_>, index: usize) -> rusqlite::Result<ContentHash> {

@@ -137,6 +137,19 @@ static MIGRATIONS: &[Migration] = &[
             'time_zone_changed');
     ",
     },
+    Migration {
+        version: 7,
+        name: "Show the OCR setting in the admin log",
+        sql: "
+        DROP INDEX events_log_admin;
+        CREATE INDEX events_log_admin ON events_log (id) WHERE action IN (
+            'account_created', 'account_changed', 'account_deleted', 'module_changed',
+            'backup_changed', 'backup_restored', 'update_installed', 'retention_changed',
+            'previews_changed', 'sign_in_failed', 'group_created', 'group_renamed',
+            'group_deleted', 'group_joined', 'group_left', 'server_renamed',
+            'time_zone_changed', 'ocr_changed');
+    ",
+    },
 ];
 
 /// The actions the admin log shows. It matches the `events_log_admin`
@@ -144,7 +157,8 @@ static MIGRATIONS: &[Migration] = &[
 const ADMIN_ACTIONS: &str = "'account_created', 'account_changed', 'account_deleted', \
     'module_changed', 'backup_changed', 'backup_restored', 'update_installed', \
     'retention_changed', 'previews_changed', 'sign_in_failed', 'group_created', 'group_renamed', \
-    'group_deleted', 'group_joined', 'group_left', 'server_renamed', 'time_zone_changed'";
+    'group_deleted', 'group_joined', 'group_left', 'server_renamed', 'time_zone_changed', \
+    'ocr_changed'";
 
 /// Sign-ins and account changes, which make up someone's own activity log.
 const ACCOUNT_ACTIONS: &str = "'signed_in', 'sign_in_failed', 'signed_out', 'session_ended', \
@@ -421,6 +435,10 @@ pub enum Action {
     /// Details: `link`, `sender`, the name they gave, and `review`,
     /// whether the files wait for review.
     LinkUploaded,
+    /// An admin turned reading words in scans and pictures on or off, or
+    /// chose its languages (decision 42). Details: `on` and `languages`,
+    /// Tesseract's codes.
+    OcrChanged,
 }
 
 impl Action {
@@ -477,10 +495,11 @@ impl Action {
             Self::OwnershipTransferred => "ownership_transferred",
             Self::AccessRequested => "access_requested",
             Self::LinkUploaded => "link_uploaded",
+            Self::OcrChanged => "ocr_changed",
         }
     }
 
-    const ALL: [Self; 51] = [
+    const ALL: [Self; 52] = [
         Self::Added,
         Self::Edited,
         Self::Renamed,
@@ -532,6 +551,7 @@ impl Action {
         Self::OwnershipTransferred,
         Self::AccessRequested,
         Self::LinkUploaded,
+        Self::OcrChanged,
     ];
 
     fn from_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Self> {

@@ -778,3 +778,288 @@ async fn hash_of(s: &Server, name: &str) -> ContentHash {
     };
     blob.hash
 }
+
+/// A picture of three lines of words, as a scanner or a phone's camera
+/// makes one, from libvips outside the sandbox: black words on white with
+/// a margin, as PNG and JPEG, with its width and height.
+fn words_picture(dir: &Path) -> (Vec<u8>, Vec<u8>, u32, u32) {
+    let run = |args: &[&str]| {
+        let made = Command::new("vips").args(args).output().unwrap();
+        assert!(
+            made.status.success(),
+            "libvips couldn't make the picture: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+    };
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    run(&[
+        "text",
+        &path("ink.v"),
+        "Invoice 2026\nLake house budget for the Rivera family\nTotal due: 1,245.50",
+        "--dpi",
+        "300",
+    ]);
+    run(&["invert", &path("ink.v"), &path("paper.v")]);
+    let size = |field: &str| -> u32 {
+        let out = Command::new("vipsheader")
+            .args(["-f", field, &path("paper.v")])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let (width, height) = (size("width") + 200, size("height") + 200);
+    run(&[
+        "embed",
+        &path("paper.v"),
+        &path("words.png"),
+        "100",
+        "100",
+        &width.to_string(),
+        &height.to_string(),
+        "--extend",
+        "white",
+    ]);
+    run(&["copy", &path("words.png"), &path("words.jpg")]);
+    (
+        std::fs::read(dir.join("words.png")).unwrap(),
+        std::fs::read(dir.join("words.jpg")).unwrap(),
+        width,
+        height,
+    )
+}
+
+/// A PDF of `pages` pages that are only the gray JPEG `jpeg`, as a
+/// scanner makes one.
+fn scan_pdf(jpeg: &[u8], width: u32, height: u32, pages: usize) -> Vec<u8> {
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+            (0..pages)
+                .map(|page| format!("{} 0 R", 3 + page * 3))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+        .into_bytes(),
+    ];
+    let shown = 540.0 * f64::from(height) / f64::from(width);
+    for page in 0..pages {
+        let first = 3 + page * 3;
+        let content = format!("q 540 0 0 {shown:.2} 36 600 cm /Scan Do Q");
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << /XObject << /Scan {} 0 R >> >> /Contents {} 0 R >>",
+                first + 2,
+                first + 1
+            )
+            .into_bytes(),
+        );
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            )
+            .into_bytes(),
+        );
+        let mut image = format!(
+            "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
+             /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            jpeg.len()
+        )
+        .into_bytes();
+        image.extend_from_slice(jpeg);
+        image.extend_from_slice(b"\nendstream");
+        objects.push(image);
+    }
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+/// A photo with no words in it: blurred noise, like sky or sand.
+fn wordless_photo(dir: &Path) -> Vec<u8> {
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    for args in [
+        vec![
+            "gaussnoise",
+            &path("noise.v"),
+            "1600",
+            "1200",
+            "--sigma",
+            "40",
+        ],
+        vec!["gaussblur", &path("noise.v"), &path("sky.jpg"), "6"],
+    ] {
+        let made = Command::new("vips").args(&args).output().unwrap();
+        assert!(made.status.success());
+    }
+    std::fs::read(dir.join("sky.jpg")).unwrap()
+}
+
+/// Runs the worker until `done` says what it's waiting for has happened.
+async fn run_until<F: AsyncFn() -> bool>(texts: &Texts, what: &str, done: F) {
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(texts.clone().run(async move {
+        let _ = stopped.wait_for(|&stopped| stopped).await;
+    }));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    while !done().await {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn reads_the_words_in_scans_and_pictures() {
+    let s = start().await;
+    let (png, jpeg, width, height) = words_picture(s.dir.path());
+    let receipt = s.save("receipt.png", &png).await;
+    // Saved first, so it's read last: newer files come first.
+    s.save("scan.pdf", &scan_pdf(&jpeg, width, height, 2)).await;
+    let sky = s.save("sky.jpg", &wordless_photo(s.dir.path())).await;
+    let notes = s.save("notes.txt", b"Rivera family notes").await;
+    // Read without OCR, they're waiting for it.
+    assert!(!s.texts.make_now(receipt).await.unwrap());
+
+    run_until(&s.texts, "OCR didn't read the scans", async || {
+        s.texts.ocr_status().borrow().waiting == 0
+            && s.find(s.alex, s.anywhere("Rivera budget").await)
+                .await
+                .len()
+                == 2
+    })
+    .await;
+    let mut found = s.find(s.alex, s.anywhere("Rivera budget").await).await;
+    found.sort();
+    assert_eq!(found, ["receipt.png", "scan.pdf"]);
+    // A photo with no words has none, rather than made-up ones.
+    let words = s.texts.recognized(sky).await.unwrap();
+    assert_eq!(words, None);
+
+    // OCR's words are there to copy, a text file's aren't: they're its own.
+    let words = s.texts.recognized(receipt).await.unwrap().unwrap();
+    assert!(
+        words.contains("Lake house budget for the Rivera family"),
+        "{words}"
+    );
+    assert_eq!(s.texts.recognized(notes).await.unwrap(), None);
+    let scan = hash_of(&s, "scan.pdf").await;
+    let words = s.texts.recognized(scan).await.unwrap().unwrap();
+    // Both pages, a paragraph apart.
+    assert_eq!(words.matches("Invoice 2026").count(), 2, "{words}");
+    assert_eq!(s.texts.status().borrow().waiting, 0);
+}
+
+/// Downloads a file that isn't the language asked for.
+struct WrongFile;
+
+impl accordion_core::transcripts::Download for WrongFile {
+    fn download<'a>(
+        &'a self,
+        _url: &'a str,
+        to: &'a Path,
+        _limit: u64,
+        _progress: &'a (dyn Fn(u64) + Send + Sync),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<[u8; 32], String>> + Send + 'a>> {
+        Box::pin(async move {
+            use sha2::Digest;
+            std::fs::write(to, b"not a language").map_err(|err| err.to_string())?;
+            Ok(sha2::Sha256::digest(b"not a language").into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn reads_again_in_new_languages_and_keeps_only_the_right_files() {
+    let s = start().await;
+    let (png, ..) = words_picture(s.dir.path());
+    let receipt = s.save("receipt.png", &png).await;
+    run_until(&s.texts, "OCR didn't read the picture", async || {
+        s.texts.recognized(receipt).await.unwrap().is_some()
+    })
+    .await;
+    let ocr = s.dir.path().join("cache").join("ocr");
+    assert!(ocr.join("eng.traineddata").is_file());
+
+    let texts = Texts::open(
+        s.db.clone(),
+        s.storage.clone(),
+        s.thumbnails.clone(),
+        s.dir.path(),
+        texts::Tools {
+            workers: workers::workers(s.dir.path()),
+            download: Some(std::sync::Arc::new(WrongFile)),
+            ..texts::Tools::installed(LAUNCHER)
+        },
+    )
+    .await
+    .unwrap();
+    for (languages, refused) in [
+        (vec!["xx"], "doesn't know the language"),
+        (vec![], "at least one"),
+        (vec!["eng", "fra", "deu", "spa", "ita", "por"], "at most 5"),
+    ] {
+        let err = texts.set_ocr(true, &languages).await.unwrap_err();
+        assert!(err.to_string().contains(refused), "{err}");
+    }
+    texts.set_ocr(true, &["eng", "fra"]).await.unwrap();
+    // The picture waits to be read in both, and its words stay meanwhile.
+    assert_eq!(texts.ocr_status().borrow().waiting, 1);
+    let words = Words::parse("Rivera");
+    assert!(
+        texts
+            .matching(&words)
+            .await
+            .unwrap()
+            .rank(receipt)
+            .is_some()
+    );
+    let mut status = texts.ocr_status();
+    let failed = status
+        .wait_for(|status| matches!(status.state, texts::OcrState::Failed(_)))
+        .await
+        .unwrap()
+        .clone();
+    let texts::OcrState::Failed(problem) = failed.state else {
+        unreachable!()
+    };
+    assert!(
+        problem.contains("isn't the file Accordion expects"),
+        "{problem}"
+    );
+    assert!(!ocr.join("fra.traineddata").exists());
+    assert!(!ocr.join("fra.traineddata.part").exists());
+
+    // Back to English reads nothing again; off removes the languages.
+    texts.set_ocr(true, &["eng"]).await.unwrap();
+    assert_eq!(texts.ocr_status().borrow().waiting, 0);
+    texts.set_ocr(false, &["eng"]).await.unwrap();
+    assert_eq!(texts.ocr_status().borrow().state, texts::OcrState::Off);
+    assert_eq!(std::fs::read_dir(&ocr).unwrap().count(), 0);
+    // And the setting is kept.
+    let again = open_texts(&s.db, &s.storage, &s.thumbnails, s.dir.path()).await;
+    assert!(!again.ocr_status().borrow().on);
+}

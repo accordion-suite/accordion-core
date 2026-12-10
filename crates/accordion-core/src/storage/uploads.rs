@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use accordion_types::{ItemId, UploadId, UserId};
+use accordion_types::{ItemId, LinkId, UploadId, UserId};
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -35,6 +35,17 @@ pub struct Upload {
     /// How much has safely arrived. The next piece starts here.
     pub received: u64,
     pub created_at: String,
+    /// Whether it's held for review, so it stays until it's saved or
+    /// canceled (decision 41).
+    pub held: bool,
+}
+
+/// Who sent a file through a link, for the event that records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub link: LinkId,
+    /// The name they gave.
+    pub sender: String,
 }
 
 /// Each upload's hashing so far, kept between pieces so finishing doesn't
@@ -114,7 +125,8 @@ impl Storage {
             .db
             .read(move |conn| {
                 conn.query_row(
-                    "SELECT owner_id, coalesce(started_by, owner_id), size, created_at
+                    "SELECT owner_id, coalesce(started_by, owner_id), size, created_at,
+                            held_at IS NOT NULL
                      FROM storage_uploads WHERE id = ?1",
                     [id.as_uuid()],
                     |row| {
@@ -125,6 +137,7 @@ impl Storage {
                             size: size_from(row, 2)?,
                             received: 0,
                             created_at: row.get(3)?,
+                            held: row.get(4)?,
                         })
                     },
                 )
@@ -218,7 +231,7 @@ impl Storage {
         parent: ItemId,
         name: &str,
     ) -> Result<Item, Error> {
-        self.finish(id, parent, name, Over::Any).await
+        self.finish(id, parent, name, Over::Any, None).await
     }
 
     /// Saves a finished upload as a new file `name` in `parent`, refusing
@@ -229,7 +242,66 @@ impl Storage {
         parent: ItemId,
         name: &str,
     ) -> Result<Item, Error> {
-        self.finish(id, parent, name, Over::Nothing).await
+        self.finish(id, parent, name, Over::Nothing, None).await
+    }
+
+    /// Saves a finished upload sent through a link as a new file `name` in
+    /// `parent`, refusing the name if a file already has it. The event that
+    /// records it names the link and the sender.
+    pub async fn finish_sent_upload(
+        &self,
+        id: UploadId,
+        parent: ItemId,
+        name: &str,
+        sent: &Sent,
+    ) -> Result<Item, Error> {
+        self.finish(id, parent, name, Over::Nothing, Some(sent))
+            .await
+    }
+
+    /// Keeps a finished upload until it's saved or canceled, past the day
+    /// an upload with no progress waits, such as one sent through a link
+    /// that waits for review.
+    pub async fn hold_upload(&self, id: UploadId) -> Result<Upload, Error> {
+        let hashed = self.hashed(id);
+        let _hashed = hashed.lock().await;
+        let upload = self.found(id, self.upload(id).await)?;
+        if upload.received != upload.size {
+            return Err(Error::UploadIncomplete {
+                received: upload.received,
+                size: upload.size,
+            });
+        }
+        self.inner
+            .db
+            .write(move |tx| {
+                tx.execute(
+                    concat!(
+                        "UPDATE storage_uploads SET held_at = coalesce(held_at, ",
+                        sql_now!(),
+                        ") WHERE id = ?1"
+                    ),
+                    [id.as_uuid()],
+                )?;
+                Ok::<_, Error>(())
+            })
+            .await?;
+        Ok(Upload {
+            held: true,
+            ..upload
+        })
+    }
+
+    /// Reads a finished upload, such as one held for review, from the start.
+    pub async fn read_upload(&self, id: UploadId) -> Result<tokio::fs::File, Error> {
+        let upload = self.found(id, self.upload(id).await)?;
+        if upload.received != upload.size {
+            return Err(Error::UploadIncomplete {
+                received: upload.received,
+                size: upload.size,
+            });
+        }
+        Ok(tokio::fs::File::open(self.inner.blobs.upload_path(id)).await?)
     }
 
     /// Saves a finished upload as the file's new version, but only if its
@@ -249,7 +321,7 @@ impl Storage {
             return Err(Error::InTrash);
         }
         let parent = item.parent.ok_or(Error::NotAFile)?;
-        self.finish(id, parent, &item.name, Over::File(file, base, None))
+        self.finish(id, parent, &item.name, Over::File(file, base, None), None)
             .await
     }
 
@@ -259,6 +331,7 @@ impl Storage {
         parent: ItemId,
         name: &str,
         over: Over,
+        sent: Option<&Sent>,
     ) -> Result<Item, Error> {
         let name = check_name(name)?;
         let hashed = self.hashed(id);
@@ -282,7 +355,7 @@ impl Storage {
             },
         };
         let result = self
-            .save(parent, name, &received, Some(id), over, None, &[])
+            .save(parent, name, &received, Some(id), over, None, &[], sent)
             .await;
         match result {
             Ok(_) => self.forget(id),
@@ -315,7 +388,7 @@ impl Storage {
             .read(|conn| {
                 let ids = conn
                     .prepare(concat!(
-                        "SELECT id FROM storage_uploads WHERE updated_at < ",
+                        "SELECT id FROM storage_uploads WHERE held_at IS NULL AND updated_at < ",
                         sql_now!("-1 day")
                     ))?
                     .query_map([], |row| Ok(UploadId::from_uuid(row.get(0)?)))?

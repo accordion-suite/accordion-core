@@ -153,7 +153,7 @@ const ACCOUNT_ACTIONS: &str = "'signed_in', 'sign_in_failed', 'signed_out', 'ses
 const SHARE_ACTIONS: &str = "'shared', 'share_changed', 'unshared'";
 /// Notices about an item for one person only, which activity leaves out.
 const PERSONAL_ACTIONS: &str = "'reminder_due', 'import_finished', 'mentioned', 'replied', \
-    'ownership_offered', 'ownership_declined', 'access_requested'";
+    'ownership_offered', 'ownership_declined', 'access_requested', 'link_uploaded'";
 
 /// Edits to one file by one person this close together become one event,
 /// and a restore this soon after the same person trashed it undoes it.
@@ -414,6 +414,13 @@ pub enum Action {
     /// whoever manages it hear about it, and it's never in anyone's
     /// activity. Details: `message`, or null.
     AccessRequested,
+    /// Someone without an account sent files to a folder through a link
+    /// (decision 41). The item is the link's folder, and `other` is who
+    /// made the link. They and the folder's owner hear about it, at most
+    /// once an hour for each link, and it's never in anyone's activity.
+    /// Details: `link`, `sender`, the name they gave, and `review`,
+    /// whether the files wait for review.
+    LinkUploaded,
 }
 
 impl Action {
@@ -469,10 +476,11 @@ impl Action {
             Self::OwnershipDeclined => "ownership_declined",
             Self::OwnershipTransferred => "ownership_transferred",
             Self::AccessRequested => "access_requested",
+            Self::LinkUploaded => "link_uploaded",
         }
     }
 
-    const ALL: [Self; 50] = [
+    const ALL: [Self; 51] = [
         Self::Added,
         Self::Edited,
         Self::Renamed,
@@ -523,6 +531,7 @@ impl Action {
         Self::OwnershipDeclined,
         Self::OwnershipTransferred,
         Self::AccessRequested,
+        Self::LinkUploaded,
     ];
 
     fn from_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Self> {
@@ -1111,6 +1120,12 @@ pub(crate) fn record(conn: &Connection, actor: Actor, event: &NewEvent) -> rusql
             .collect(),
         Action::LinkOpened | Action::ReminderDue | Action::ImportFinished => {
             event.other.into_iter().collect()
+        }
+        // Files sent through a link: whoever made it, and the folder's owner.
+        Action::LinkUploaded => {
+            let mut people: Vec<UserId> = event.other.into_iter().collect();
+            people.extend(event.owner.filter(|owner| Some(*owner) != event.other));
+            people
         }
         action if action.changes_files() => match (actor.user, event.owner) {
             (Some(user), Some(owner)) if user != owner => vec![owner],

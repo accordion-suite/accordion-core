@@ -37,6 +37,7 @@ pub use shortcuts::Shortcut;
 pub(crate) use transfers::sharers;
 pub use transfers::{AccessRequest, MAX_REQUEST_MESSAGE, Offer};
 pub use upkeep::{Checked, Cleaned, Damage, Purged, RETENTION_CHOICES, Retention, StorageStatus};
+pub use uploads::Sent;
 pub use uploads::Upload;
 
 use std::collections::{HashMap, HashSet};
@@ -438,6 +439,15 @@ static MIGRATIONS: &[Migration] = &[
         CREATE UNIQUE INDEX storage_shortcuts_one_each
             ON storage_shortcuts (owner_id, parent_id, target_id) WHERE removed_at IS NULL;
         CREATE INDEX storage_shortcuts_parent ON storage_shortcuts (parent_id);
+    ",
+    },
+    Migration {
+        version: 16,
+        name: "Hold uploads for review",
+        sql: "
+        -- An upload sent through a link that waits for review (decision
+        -- 41). It stays until it's accepted or deleted, not just a day.
+        ALTER TABLE storage_uploads ADD COLUMN held_at TEXT;
     ",
     },
 ];
@@ -1530,7 +1540,9 @@ impl Storage {
             }),
         );
         let result = self
-            .save(parent, file.name, &received, None, over, None, editors)
+            .save(
+                parent, file.name, &received, None, over, None, editors, None,
+            )
             .await;
         let _ = tokio::fs::remove_file(&received.path).await;
         result
@@ -1585,7 +1597,7 @@ impl Storage {
         // taking the lock.
         let received = self.inner.blobs.receive(contents).await?;
         let result = self
-            .save(parent, name, &received, None, over, dates, &[])
+            .save(parent, name, &received, None, over, dates, &[], None)
             .await;
         // Gone already if it was stored. Otherwise nothing uses it.
         let _ = tokio::fs::remove_file(&received.path).await;
@@ -1606,8 +1618,16 @@ impl Storage {
         over: Over,
         dates: Option<Dates>,
         editors: &[UserId],
+        sent: Option<&Sent>,
     ) -> Result<Item, Error> {
         let blob = received.blob;
+        let sent_details = sent.map(
+            |sent| serde_json::json!({ "how": "link", "link": sent.link, "sender": sent.sender }),
+        );
+        let added_event = move |id: ItemId, owner: UserId| match &sent_details {
+            Some(details) => added(id, owner, "link").details(details.clone()),
+            None => added(id, owner, "uploaded"),
+        };
         let _changes = self.inner.changes.lock().await;
         // Check before storing the contents, so refused contents never reach
         // blobs/. The lock keeps the answer true until the commit.
@@ -1647,7 +1667,7 @@ impl Storage {
                     }
                     None => {
                         insert_item(tx, new_id, parent.owner, parent.id, &name, "file", dates)?;
-                        record(tx, actor, added(new_id, parent.owner, "uploaded"))?;
+                        record(tx, actor, added_event(new_id, parent.owner))?;
                         new_id
                     }
                 };
@@ -2165,6 +2185,33 @@ impl Storage {
                 delete_for_good(tx, &item, actor)
             })
             .await
+    }
+
+    /// Deletes a file for good, without the trash, while its contents are
+    /// still `hash`, such as someone taking back what they sent through a
+    /// link (decision 41). Refuses with [`Error::Changed`] once they
+    /// aren't.
+    pub async fn take_back(&self, id: ItemId, hash: ContentHash) -> Result<(), Error> {
+        let _changes = self.inner.changes.lock().await;
+        let before = self.view_path(id).await?;
+        let actor = self.actor;
+        self.inner
+            .db
+            .write(move |tx| {
+                let item = item(tx, id)?.ok_or(Error::NotFound)?;
+                if item.trashed_at.is_some() {
+                    return Err(Error::InTrash);
+                }
+                match item.kind {
+                    ItemKind::File { blob, .. } if blob.hash == hash => {}
+                    ItemKind::File { .. } => return Err(Error::Changed),
+                    ItemKind::Folder => return Err(Error::NotAFile),
+                }
+                delete_for_good(tx, &item, actor)
+            })
+            .await?;
+        self.update_view(Change::Hide { before }).await;
+        Ok(())
     }
 
     /// Deletes everything in `owner`'s trash for good.
@@ -3363,7 +3410,7 @@ fn record(conn: &Connection, actor: Actor, event: NewEvent) -> Result<(), Error>
 }
 
 /// An event for an item that was just added, `how` being "created",
-/// "uploaded", or "copied".
+/// "uploaded", "copied", or "link", for a file sent through a link.
 fn added(id: ItemId, owner: UserId, how: &str) -> NewEvent {
     NewEvent::about(Action::Added, id, owner).details(serde_json::json!({ "how": how }))
 }

@@ -270,8 +270,8 @@ impl Storage {
     }
 
     /// Removes stored contents that nothing has used for a day, uploads
-    /// with no progress for a day, and pieces of uploads a crash left
-    /// behind.
+    /// with no progress for a day, pieces of uploads a crash left behind,
+    /// and shortcuts removed a day ago.
     ///
     /// The day's wait means a file deleted for good can still come back
     /// from the same contents uploaded again, without storing them twice.
@@ -313,6 +313,7 @@ impl Storage {
                         ),
                         [],
                     )?;
+                    super::shortcuts::forget_removed(tx)?;
                     Ok::<_, Error>(())
                 })
                 .await?;

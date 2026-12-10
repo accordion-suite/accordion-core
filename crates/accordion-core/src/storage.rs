@@ -22,6 +22,7 @@
 pub mod blobs;
 mod changes;
 mod shares;
+mod shortcuts;
 mod transfers;
 mod upkeep;
 mod uploads;
@@ -32,6 +33,7 @@ pub(crate) use changes::forget_cursors;
 pub use changes::{Changes, PAGE as SYNC_PAGE, SyncChange, SyncItem, SyncPage, SyncStart};
 pub use shares::{Access, GroupShare, Share, ShareEvent, ShareLevel, Shared, SharedOut, Unshared};
 pub(crate) use shares::{access, people_with_access};
+pub use shortcuts::Shortcut;
 pub(crate) use transfers::sharers;
 pub use transfers::{AccessRequest, MAX_REQUEST_MESSAGE, Offer};
 pub use upkeep::{Checked, Cleaned, Damage, Purged, RETENTION_CHOICES, Retention, StorageStatus};
@@ -412,6 +414,32 @@ static MIGRATIONS: &[Migration] = &[
         ) STRICT, WITHOUT ROWID;
     ",
     },
+    Migration {
+        version: 15,
+        name: "Add shortcuts",
+        sql: "
+        -- A shortcut in someone's My Drive to an item, often someone
+        -- else's (decision 35). Only the person who made it sees it. It
+        -- keeps a name of its own, and stays when they can't open the item
+        -- any more, so the item isn't a reference.
+        CREATE TABLE storage_shortcuts (
+            id BLOB PRIMARY KEY CHECK (length(id) = 16),
+            owner_id BLOB NOT NULL REFERENCES identity_users (id) ON DELETE CASCADE,
+            parent_id BLOB NOT NULL REFERENCES storage_items (id) ON DELETE CASCADE,
+            target_id BLOB NOT NULL CHECK (length(target_id) = 16),
+            name TEXT NOT NULL,
+            -- Whether the item was a folder, to show its icon when it
+            -- can't be opened.
+            folder INTEGER NOT NULL CHECK (folder IN (0, 1)),
+            created_at TEXT NOT NULL,
+            -- Removed shortcuts stay a day, so removing one can be undone.
+            removed_at TEXT
+        ) STRICT, WITHOUT ROWID;
+        CREATE UNIQUE INDEX storage_shortcuts_one_each
+            ON storage_shortcuts (owner_id, parent_id, target_id) WHERE removed_at IS NULL;
+        CREATE INDEX storage_shortcuts_parent ON storage_shortcuts (parent_id);
+    ",
+    },
 ];
 
 /// My Drive's place. Its top folder has an empty name.
@@ -543,6 +571,15 @@ pub enum Error {
 
     #[error("Messages can be up to {MAX_REQUEST_MESSAGE} characters long.")]
     MessageTooLong,
+
+    #[error("That shortcut doesn't exist. It may have been removed.")]
+    NoShortcut,
+
+    #[error("Shortcuts go in My Drive, or in one of your folders in it.")]
+    ShortcutPlace,
+
+    #[error("That folder already has a shortcut to it.")]
+    ShortcutExists,
 
     #[error("Trash and versions can be kept for 7, 30, 90, or 365 days. Choose one of those.")]
     InvalidRetention,
@@ -2329,6 +2366,11 @@ impl Storage {
             .inner
             .db
             .write(move |tx| {
+                // Shortcuts are only for the person who made them.
+                tx.execute(
+                    "DELETE FROM storage_shortcuts WHERE owner_id = ?1",
+                    [owner.as_uuid()],
+                )?;
                 let tops: Vec<(ItemId, String, String)> = tx
                     .prepare(
                         "SELECT id, place, name FROM storage_items

@@ -107,6 +107,12 @@ id_type!(
 );
 
 id_type!(
+    /// The ID of a shortcut in someone's My Drive to an item, which may
+    /// be someone else's (decision 35).
+    ShortcutId
+);
+
+id_type!(
     /// The ID of a place backups go, such as a USB disk.
     BackupTargetId
 );

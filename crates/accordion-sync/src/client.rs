@@ -230,10 +230,9 @@ impl Client {
                 )));
             }
         }
-        let builder =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|err| Error::Server(format!("couldn't set up TLS ({err})")))?;
+        let builder = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|err| Error::Server(format!("couldn't set up TLS ({err})")))?;
         let mut tls = if reach.trust.is_empty() {
             builder
                 .try_with_platform_verifier()
@@ -854,6 +853,14 @@ impl Contents {
             }
         }
     }
+}
+
+/// rustls's *ring* provider. rustls 0.23.48 deprecates it, since *ring* has
+/// no post-quantum key exchange. Accordion keeps it until moving to aws-lc-rs
+/// is decided, since that changes how every platform builds.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Error> {

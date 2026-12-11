@@ -293,11 +293,6 @@ pub static LANGUAGES: &[Language] = &[
         sha256: "ced037562e8c80c13122dece28dd477d399af80911a28791a66a63ac1e3445ca",
     },
     Language {
-        code: "frk",
-        size: 20,
-        sha256: "7cd1b541e9d3884b9546a7d292c4f349cdb45ff646b4b43166dfc5099a8ad1a1",
-    },
-    Language {
         code: "frm",
         size: 2024948,
         sha256: "3fe6eed7108136a85dbbf53baf23d9fb435afe1262323f5fba7711b6c6048728",
@@ -1439,12 +1434,19 @@ mod tests {
 
     #[test]
     fn knows_every_language_once() {
-        assert_eq!(LANGUAGES.len(), 124);
+        assert_eq!(LANGUAGES.len(), 123);
         let mut codes: Vec<_> = LANGUAGES.iter().map(|language| language.code).collect();
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), LANGUAGES.len());
         assert!(language(DEFAULT_LANGUAGE).is_some());
         assert!(LANGUAGES.iter().all(|language| language.sha256.len() == 64));
+        // Every model is a real file. The repository's links between names,
+        // such as frk to deu_latf, aren't languages of their own.
+        assert!(LANGUAGES.iter().all(|language| language.size > 100_000));
+        let mut hashes: Vec<_> = LANGUAGES.iter().map(|language| language.sha256).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), LANGUAGES.len());
     }
 }

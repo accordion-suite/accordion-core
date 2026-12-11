@@ -115,6 +115,9 @@ pub(super) fn location_address(location: &str) -> Option<Address> {
 /// certificate, which is the point, but it does check that the server holds
 /// the certificate's key. Nothing is sent over the connection.
 pub(super) async fn certificate(host: &str, port: u16) -> Result<CertificateDer<'static>, String> {
+    // rustls 0.23.48 deprecates *ring*, which has no post-quantum key
+    // exchange. Accordion keeps it until moving to aws-lc-rs is decided.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()

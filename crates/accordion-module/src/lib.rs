@@ -21,6 +21,7 @@ use accordion_core::db::Database;
 use accordion_core::events::Events;
 use accordion_core::identity::Identity;
 use accordion_core::live::Live;
+use accordion_core::packs::Packs;
 use accordion_core::storage::Storage;
 use accordion_core::takeout::{Imports, Product};
 use accordion_core::texts::Texts;
@@ -109,6 +110,9 @@ pub struct Services {
     /// product adds its importer here when it starts, and keeps the guard
     /// until it stops.
     pub takeout: Imports,
+    /// Files a module downloads once an admin turns them on, such as Docs'
+    /// font pack (decision 43). A module registers its pack when it starts.
+    pub packs: Packs,
     /// Where link pages are, such as `https://f8q2m.ourhome.dedyn.io`, while
     /// an admin has link sharing on (decision 22).
     pub link_origin: watch::Receiver<Option<String>>,

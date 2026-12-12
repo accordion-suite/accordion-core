@@ -12,6 +12,7 @@ pub mod events;
 mod html;
 pub mod identity;
 pub mod live;
+pub mod packs;
 mod random;
 pub mod storage;
 pub mod takeout;

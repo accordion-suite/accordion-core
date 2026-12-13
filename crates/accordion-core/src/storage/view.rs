@@ -100,7 +100,7 @@ fn write(base: &Path, entries: &[Entry]) -> io::Result<()> {
 
 /// Points `path` at `contents`. The new link is made under a temporary name
 /// and renamed into place, so `path` always holds a whole file.
-fn link(contents: &Path, path: &Path) -> io::Result<()> {
+pub(super) fn link(contents: &Path, path: &Path) -> io::Result<()> {
     let dir = create_parent(path)?;
     let temporary = dir.join(format!(".accordion-{}", random_name()));
     std::fs::hard_link(contents, &temporary)?;
@@ -109,13 +109,13 @@ fn link(contents: &Path, path: &Path) -> io::Result<()> {
     })
 }
 
-fn create_parent(path: &Path) -> io::Result<&Path> {
+pub(super) fn create_parent(path: &Path) -> io::Result<&Path> {
     let dir = path.parent().expect("view paths have a parent");
     std::fs::create_dir_all(dir)?;
     Ok(dir)
 }
 
-fn exists(path: &Path) -> io::Result<bool> {
+pub(super) fn exists(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -123,7 +123,7 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(super) fn remove(path: &Path) -> io::Result<()> {
     let result = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),

@@ -8,7 +8,7 @@ use accordion_core::db::Database;
 use accordion_core::events::{Actor, Via};
 use accordion_core::identity::{Identity, NewUser};
 use accordion_core::storage::{
-    Dates, Error, Found, Hit, ItemKind, LeaveFiles, Only, Search, Storage,
+    Dates, Error, Found, Hit, ItemKind, LeaveFiles, LinkChange, Only, Search, Storage,
 };
 use accordion_core::texts::Words;
 use accordion_types::{Role, UserId};
@@ -1449,4 +1449,88 @@ async fn reaches_only_whats_inside_a_linked_folder() {
     server.storage.delete(photos.id).await.unwrap();
     assert_eq!(within(beach.id).await.unwrap(), None);
     assert_eq!(within(photos.id).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn module_contents_kept_for_a_person_count_toward_their_limit() {
+    let server = start().await;
+    let alex = server.user("alex").await;
+    let storage = &server.storage;
+    storage.set_quota(alex, Some(10)).await.unwrap();
+
+    let size = storage
+        .store_for(alex, "mail", "one", &b"hello"[..], |_, blob| {
+            Ok::<_, Error>(blob.size)
+        })
+        .await
+        .unwrap();
+    assert_eq!(size, 5);
+    let hash = storage
+        .store_for(alex, "mail", "two", &b"hello"[..], |_, blob| {
+            Ok::<_, Error>(blob.hash)
+        })
+        .await
+        .unwrap();
+    // Each counts at its full size, though they're stored once.
+    assert_eq!(storage.usage(alex).await.unwrap().used, 10);
+    assert_eq!(
+        storage.space_by_module(alex).await.unwrap(),
+        [("mail".to_owned(), 10)]
+    );
+    assert_eq!(blob_count(server.dir.path()), 1);
+
+    // Over the limit, for mail and for files.
+    let full = storage
+        .store_for(alex, "mail", "three", &b"x"[..], |_, _| Ok::<_, Error>(()))
+        .await;
+    assert!(matches!(full, Err(Error::QuotaFull)), "{full:?}");
+    let top = storage.top_folder(alex).await.unwrap();
+    let full = storage.create_file(top, "a.txt", &b"x"[..]).await;
+    assert!(matches!(full, Err(Error::QuotaFull)), "{full:?}");
+
+    // A module's statement that fails keeps nothing.
+    storage.set_quota(alex, None).await.unwrap();
+    let failed = storage
+        .store_for(alex, "mail", "three", &b"three"[..], |_, _| {
+            Err::<(), _>(Error::NotFound)
+        })
+        .await;
+    assert!(matches!(failed, Err(Error::NotFound)), "{failed:?}");
+    assert_eq!(storage.usage(alex).await.unwrap().used, 10);
+
+    // A folder of links shows contents, and refuses to leave itself.
+    let links = storage.link_folder("mail").unwrap();
+    let path = PathBuf::from("alex/cur/one");
+    links
+        .change(vec![
+            LinkChange::Folder("alex/new".into()),
+            LinkChange::Link(path.clone(), hash),
+            LinkChange::Move(path.clone(), "alex/cur/two".into()),
+            // Again, as after a stop partway.
+            LinkChange::Move(path.clone(), "alex/cur/two".into()),
+            LinkChange::Remove(path),
+        ])
+        .await
+        .unwrap();
+    let shown = links.path().join("alex/cur/two");
+    assert_eq!(std::fs::read(&shown).unwrap(), b"hello");
+    assert_eq!(
+        std::fs::metadata(&shown).unwrap().ino(),
+        std::fs::metadata(storage.contents_file(hash))
+            .unwrap()
+            .ino()
+    );
+    for outside in ["", "../files", "/etc/passwd", "alex/../../files"] {
+        links
+            .change(vec![LinkChange::Remove(outside.into())])
+            .await
+            .unwrap_err();
+    }
+
+    // Deleting the account lets go of everything kept for it.
+    storage
+        .remove_owner(alex, LeaveFiles::Delete)
+        .await
+        .unwrap();
+    assert_eq!(storage.usage(alex).await.unwrap().used, 0);
 }

@@ -113,6 +113,22 @@ id_type!(
 );
 
 id_type!(
+    /// The ID of a message in someone's mail (decision 44). It stays the
+    /// same when the message moves between mailboxes.
+    MessageId
+);
+
+id_type!(
+    /// The ID of a mailbox: Inbox, Sent, and so on, or a label.
+    MailboxId
+);
+
+id_type!(
+    /// The ID of a thread: messages that reply to each other.
+    ThreadId
+);
+
+id_type!(
     /// The ID of a place backups go, such as a USB disk.
     BackupTargetId
 );

@@ -21,6 +21,7 @@
 
 pub mod blobs;
 mod changes;
+mod links;
 mod shares;
 mod shortcuts;
 mod transfers;
@@ -31,6 +32,7 @@ mod view;
 pub use blobs::{Blob, ContentHash, Problem};
 pub(crate) use changes::forget_cursors;
 pub use changes::{Changes, PAGE as SYNC_PAGE, SyncChange, SyncItem, SyncPage, SyncStart};
+pub use links::{LinkChange, LinkFolder};
 pub use shares::{Access, GroupShare, Share, ShareEvent, ShareLevel, Shared, SharedOut, Unshared};
 pub(crate) use shares::{access, people_with_access};
 pub use shortcuts::Shortcut;
@@ -450,6 +452,19 @@ static MIGRATIONS: &[Migration] = &[
         ALTER TABLE storage_uploads ADD COLUMN held_at TEXT;
     ",
     },
+    Migration {
+        version: 17,
+        name: "Keep module contents for a person",
+        sql: "
+        -- Whose storage limit a module's contents count toward, such as a
+        -- mail message's (decision 44). NULL for ones that count toward
+        -- nobody's, such as thumbnails.
+        ALTER TABLE storage_blob_refs ADD COLUMN owner_id BLOB
+            REFERENCES identity_users (id);
+        CREATE INDEX storage_blob_refs_owner ON storage_blob_refs (owner_id)
+            WHERE owner_id IS NOT NULL;
+    ",
+    },
 ];
 
 /// My Drive's place. Its top folder has an empty name.
@@ -805,8 +820,9 @@ pub struct Found {
 /// How much space a user's files take, and their limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
-    /// Every version of every file they own, including the trash, each at
-    /// its full size even when its contents are shared with another file.
+    /// Every version of every file they own, including the trash, and what
+    /// modules keep for them, such as mail, each at its full size even when
+    /// its contents are shared with another file.
     pub used: u64,
     /// Space set aside for uploads in progress.
     pub uploading: u64,
@@ -2250,8 +2266,9 @@ impl Storage {
     }
 
     /// How much space each of `owner`'s files takes, by name, including the
-    /// trash, so the sizes add up to [`Usage::used`]. Modules group them by
-    /// kind, such as photos, which storage doesn't know.
+    /// trash, so the sizes add up to [`Usage::used`] along with
+    /// [`Storage::space_by_module`]. Modules group them by kind, such as
+    /// photos, which storage doesn't know.
     pub async fn space_by_file(&self, owner: UserId) -> Result<Vec<FileSpace>, Error> {
         self.inner
             .db
@@ -2272,6 +2289,29 @@ impl Storage {
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(files)
+            })
+            .await
+    }
+
+    /// How much space each module's contents for `owner` take, by the
+    /// module's ID, such as their mail. Modules that keep nothing for them
+    /// aren't in it.
+    pub async fn space_by_module(&self, owner: UserId) -> Result<Vec<(String, u64)>, Error> {
+        self.inner
+            .db
+            .read(move |conn| {
+                let modules = conn
+                    .prepare(
+                        "SELECT r.module, sum(b.size) FROM storage_blob_refs r
+                         JOIN storage_blobs b ON b.hash = r.blob
+                         WHERE r.owner_id = ?1
+                         GROUP BY r.module ORDER BY r.module",
+                    )?
+                    .query_map([owner.as_uuid()], |row| {
+                        Ok((row.get(0)?, size_from(row, 1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(modules)
             })
             .await
     }
@@ -2479,6 +2519,12 @@ impl Storage {
                     "DELETE FROM storage_shares WHERE user_id = ?1",
                     [owner.as_uuid()],
                 )?;
+                // What modules keep for them, such as mail, goes whether or
+                // not their files are given to someone.
+                tx.execute(
+                    "DELETE FROM storage_blob_refs WHERE owner_id = ?1",
+                    [owner.as_uuid()],
+                )?;
                 Ok::<_, Error>(folder)
             })
             .await?;
@@ -2531,6 +2577,81 @@ impl Storage {
         .await;
         let _ = tokio::fs::remove_file(&received.path).await;
         result.map(|()| blob)
+    }
+
+    /// Stores contents a module keeps for `owner`, such as a message in
+    /// their mail, under a `key` that's new. They count toward `owner`'s
+    /// limit, at their full size, until the module lets go of them with
+    /// [`release_for`].
+    ///
+    /// `and` runs in the same transaction, so the module's own record of
+    /// the contents commits with them or not at all. If it fails, nothing
+    /// is kept.
+    pub async fn store_for<T, E, F>(
+        &self,
+        owner: UserId,
+        module: &'static str,
+        key: &str,
+        contents: impl AsyncRead + Unpin,
+        and: F,
+    ) -> Result<T, E>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>, Blob) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: From<Error> + From<rusqlite::Error> + Send + 'static,
+    {
+        let received = self
+            .inner
+            .blobs
+            .receive(contents)
+            .await
+            .map_err(Error::from)?;
+        let blob = received.blob;
+        let key = key.to_owned();
+        let result = async {
+            let _changes = self.inner.changes.lock().await;
+            let kept = self.keep(&received).await?;
+            let value = self
+                .inner
+                .db
+                .write(move |tx| {
+                    check_space(tx, owner, blob.size, None)?;
+                    insert_blob(tx, blob, kept.stored)?;
+                    tx.execute(
+                        concat!(
+                            "INSERT INTO storage_blob_refs (module, key, blob, owner_id, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ",
+                            sql_now!(),
+                            ")"
+                        ),
+                        (module, &key, &blob.hash.0[..], owner.as_uuid()),
+                    )?;
+                    and(tx, blob)
+                })
+                .await?;
+            if kept.repaired {
+                self.show_repair().await;
+            }
+            Ok(value)
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&received.path).await;
+        result
+    }
+
+    /// A folder of hard links to stored contents that a module keeps for
+    /// people to read without Accordion, such as Mail's Maildir. It's
+    /// `name` in the storage folder. Backups leave it out, so the module
+    /// has to be able to make it again.
+    pub fn link_folder(&self, name: &'static str) -> Result<LinkFolder, Error> {
+        assert!(
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_lowercase())
+                && !["blobs", "uploads", "files"].contains(&name),
+            "a link folder's name is lowercase letters, and isn't one of storage's own"
+        );
+        let root = self.inner.view.root().with_file_name(name);
+        LinkFolder::open(Arc::clone(&self.inner), root)
     }
 
     /// Lets go of what a module stored under `key`.
@@ -3239,6 +3360,21 @@ fn to_sql_size(size: u64) -> i64 {
     i64::try_from(size).unwrap_or(i64::MAX)
 }
 
+/// Lets go of contents a module kept with [`Storage::store_for`], in the
+/// module's own transaction, so its record of them goes at the same time.
+/// Upkeep removes them a day later, unless something else uses them.
+pub fn release_for(
+    tx: &rusqlite::Transaction<'_>,
+    module: &'static str,
+    key: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM storage_blob_refs WHERE module = ?1 AND key = ?2",
+        (module, key),
+    )?;
+    Ok(())
+}
+
 /// What a save may write over.
 #[derive(Clone, Copy)]
 enum Over {
@@ -3330,10 +3466,13 @@ fn quota(conn: &Connection, owner: UserId) -> Result<Option<u64>, Error> {
 
 fn space_used(conn: &Connection, owner: UserId) -> Result<u64, Error> {
     Ok(conn.query_row(
-        "SELECT coalesce(sum(b.size), 0) FROM storage_items i
-         JOIN storage_versions v ON v.item_id = i.id
-         JOIN storage_blobs b ON b.hash = v.blob
-         WHERE i.owner_id = ?1",
+        "SELECT (SELECT coalesce(sum(b.size), 0) FROM storage_items i
+                 JOIN storage_versions v ON v.item_id = i.id
+                 JOIN storage_blobs b ON b.hash = v.blob
+                 WHERE i.owner_id = ?1)
+              + (SELECT coalesce(sum(b.size), 0) FROM storage_blob_refs r
+                 JOIN storage_blobs b ON b.hash = r.blob
+                 WHERE r.owner_id = ?1)",
         [owner.as_uuid()],
         |row| size_from(row, 0),
     )?)

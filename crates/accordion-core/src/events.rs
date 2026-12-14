@@ -163,6 +163,19 @@ static MIGRATIONS: &[Migration] = &[
             'time_zone_changed', 'ocr_changed', 'pack_changed');
     ",
     },
+    Migration {
+        version: 9,
+        name: "Show mail domains in the admin log",
+        sql: "
+        DROP INDEX events_log_admin;
+        CREATE INDEX events_log_admin ON events_log (id) WHERE action IN (
+            'account_created', 'account_changed', 'account_deleted', 'module_changed',
+            'backup_changed', 'backup_restored', 'update_installed', 'retention_changed',
+            'previews_changed', 'sign_in_failed', 'group_created', 'group_renamed',
+            'group_deleted', 'group_joined', 'group_left', 'server_renamed',
+            'time_zone_changed', 'ocr_changed', 'pack_changed', 'mail_changed');
+    ",
+    },
 ];
 
 /// The actions the admin log shows. It matches the `events_log_admin`
@@ -171,7 +184,7 @@ const ADMIN_ACTIONS: &str = "'account_created', 'account_changed', 'account_dele
     'module_changed', 'backup_changed', 'backup_restored', 'update_installed', \
     'retention_changed', 'previews_changed', 'sign_in_failed', 'group_created', 'group_renamed', \
     'group_deleted', 'group_joined', 'group_left', 'server_renamed', 'time_zone_changed', \
-    'ocr_changed', 'pack_changed'";
+    'ocr_changed', 'pack_changed', 'mail_changed'";
 
 /// Sign-ins and account changes, which make up someone's own activity log.
 const ACCOUNT_ACTIONS: &str = "'signed_in', 'sign_in_failed', 'signed_out', 'session_ended', \
@@ -456,6 +469,10 @@ pub enum Action {
     /// such as Docs' fonts and their scripts. Details: `pack` and `parts`,
     /// empty when it's off.
     PackChanged,
+    /// An admin changed a domain mail is sent from (decision 44). Details:
+    /// `domain`, and `change`: `added`, `records`, `addresses`, `main`, or
+    /// `removed`.
+    MailChanged,
 }
 
 impl Action {
@@ -514,10 +531,11 @@ impl Action {
             Self::LinkUploaded => "link_uploaded",
             Self::OcrChanged => "ocr_changed",
             Self::PackChanged => "pack_changed",
+            Self::MailChanged => "mail_changed",
         }
     }
 
-    const ALL: [Self; 53] = [
+    const ALL: [Self; 54] = [
         Self::Added,
         Self::Edited,
         Self::Renamed,
@@ -571,6 +589,7 @@ impl Action {
         Self::LinkUploaded,
         Self::OcrChanged,
         Self::PackChanged,
+        Self::MailChanged,
     ];
 
     fn from_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Self> {

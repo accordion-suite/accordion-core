@@ -9,12 +9,15 @@
 pub mod auth;
 pub mod coedit;
 mod error;
+pub mod internet;
 
 pub use auth::{Authenticated, DavUser};
 pub use error::{ApiError, PASSWORD_NEEDED};
+pub use internet::Internet;
 
 use std::error::Error as StdError;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use accordion_core::coedit::CoEditing;
 use accordion_core::db::Database;
@@ -126,6 +129,9 @@ pub struct Services {
     /// It's what comes after the @ in the email addresses everyone has from
     /// the start (decision 44).
     pub server_address: watch::Receiver<Option<String>>,
+    /// Other computers on the internet, such as the mail servers Mail sends
+    /// to (decision 44). Tests that need none use [`internet::Offline`].
+    pub internet: Arc<dyn Internet>,
 }
 
 /// What a module gives the server when it starts.

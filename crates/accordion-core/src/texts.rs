@@ -343,7 +343,10 @@ impl Words {
     /// words, so results appear while someone is still typing. A start
     /// shorter than [`MIN_START`] matches only the whole word: "s" would
     /// match most of the index, which took over a minute on a Raspberry Pi.
-    fn query(&self) -> String {
+    ///
+    /// Modules with an index of their own ([`Texts::module_index`]) use it
+    /// too, so every search takes words the same way.
+    pub fn query(&self) -> String {
         let last = self.0.len().saturating_sub(1);
         self.0
             .iter()
@@ -420,6 +423,8 @@ struct Inner {
     thumbnails: Thumbnails,
     tools: Tools,
     sandbox: Sandbox,
+    /// The data folder's `cache/`.
+    cache: PathBuf,
     status: watch::Sender<TextStatus>,
     /// The OCR setting and how it's doing.
     ocr: watch::Sender<OcrStatus>,
@@ -460,25 +465,7 @@ impl Texts {
         std::fs::create_dir_all(&cache)?;
         let path = cache.join("search.db");
         let existed = path.exists();
-        let index = match open_index(&path).await {
-            Ok(index) => index,
-            // It can be made again, so a damaged one is started afresh.
-            Err(err) if existed => {
-                tracing::warn!(%err, "starting the search index again");
-                for suffix in ["", "-wal", "-shm"] {
-                    let mut name = path.clone().into_os_string();
-                    name.push(suffix);
-                    match std::fs::remove_file(&name) {
-                        Err(err) if err.kind() != io::ErrorKind::NotFound => {
-                            return Err(err.into());
-                        }
-                        _ => {}
-                    }
-                }
-                open_index(&path).await?
-            }
-            Err(err) => return Err(err),
-        };
+        let index = open_index(&path, INDEX_OWNER, INDEX_MIGRATIONS).await?;
         // A new index, such as after a restore, has none of the text read
         // before. A newer worker may manage what an older one couldn't.
         let fresh = !existed || index_is_empty(&index).await?;
@@ -529,6 +516,7 @@ impl Texts {
                 thumbnails,
                 sandbox,
                 tools,
+                cache,
                 status: watch::Sender::new(TextStatus {
                     unavailable,
                     ..TextStatus::default()
@@ -544,6 +532,22 @@ impl Texts {
 
     pub fn status(&self) -> watch::Receiver<TextStatus> {
         self.inner.status.subscribe()
+    }
+
+    /// Opens a module's own full-text index, `cache/{module}-search.db`,
+    /// for what it searches that isn't a file, such as Mail's messages. It
+    /// has the module's tables, from `migrations`.
+    ///
+    /// Like `search.db`, it's left out of backups, and started again when
+    /// it's damaged. So the module must notice when it's empty, and fill
+    /// it from what it keeps in the main database.
+    pub async fn module_index(
+        &self,
+        module: &'static str,
+        migrations: &'static [Migration],
+    ) -> Result<Database, Error> {
+        let path = self.inner.cache.join(format!("{module}-search.db"));
+        open_index(&path, module, migrations).await
     }
 
     /// Reads text until `stopped` finishes: the newest waiting files
@@ -695,12 +699,10 @@ impl Texts {
                 // took 5 seconds for a common word on a Raspberry Pi. The
                 // `+` keeps SQLite from turning the list into lookups.
                 let mut statement = conn.prepare(&format!(
-                    "SELECT rowid, snippet(words, 0, char({}), char({}), '…', {SNIPPET_WORDS})
-                     FROM words
+                    "SELECT rowid, {} FROM words
                      WHERE words MATCH ?1
                        AND +rowid IN (SELECT value FROM json_each(?2))",
-                    u32::from(MARK_START),
-                    u32::from(MARK_END),
+                    snippet_sql("words", 0),
                 ))?;
                 let mut snippets = HashMap::new();
                 let mut rows = statement.query((&query, &ids))?;
@@ -1084,10 +1086,34 @@ const WAITING: &str = "b.damage IS NULL
                                   WHERE item_id = v.item_id))
     AND NOT EXISTS (SELECT 1 FROM texts t WHERE t.hash = b.hash)";
 
-async fn open_index(path: &Path) -> Result<Database, Error> {
-    let index = Database::open(path)?;
-    index.migrate(INDEX_OWNER, INDEX_MIGRATIONS).await?;
-    Ok(index)
+/// Opens an index in the cache. It can be made again, so a damaged one is
+/// started afresh.
+async fn open_index(
+    path: &Path,
+    owner: &'static str,
+    migrations: &'static [Migration],
+) -> Result<Database, Error> {
+    let open = async || {
+        let index = Database::open(path)?;
+        index.migrate(owner, migrations).await?;
+        Ok::<_, Error>(index)
+    };
+    let existed = path.exists();
+    match open().await {
+        Err(err) if existed => {
+            tracing::warn!(%err, index = %path.display(), "starting a search index again");
+            for suffix in ["", "-wal", "-shm"] {
+                let mut name = path.as_os_str().to_owned();
+                name.push(suffix);
+                match std::fs::remove_file(&name) {
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+                    _ => {}
+                }
+            }
+            open().await
+        }
+        opened => opened,
+    }
 }
 
 async fn index_is_empty(index: &Database) -> Result<bool, Error> {
@@ -1163,8 +1189,19 @@ fn clean(text: &str) -> String {
     kept
 }
 
-/// A line from FTS5's `snippet`, split at the marks around matching words.
-fn pieces(line: &str) -> Vec<Piece> {
+/// The SQL for a line of the text in a full-text `table`'s `column` around
+/// where a search matched, for [`pieces`]. What's indexed must have no
+/// control characters, which mark the words.
+pub fn snippet_sql(table: &str, column: usize) -> String {
+    format!(
+        "snippet({table}, {column}, char({}), char({}), '…', {SNIPPET_WORDS})",
+        u32::from(MARK_START),
+        u32::from(MARK_END),
+    )
+}
+
+/// A line from [`snippet_sql`], split at the marks around matching words.
+pub fn pieces(line: &str) -> Vec<Piece> {
     let mut pieces = Vec::new();
     let mut matched = false;
     let mut text = String::new();

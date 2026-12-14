@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use accordion_core::db::Database;
+use accordion_core::db::{Database, Migration, rusqlite};
 use accordion_core::events::{Actor, Via};
 use accordion_core::identity::{Identity, NewUser};
 use accordion_core::storage::{
@@ -1062,4 +1062,57 @@ async fn reads_again_in_new_languages_and_keeps_only_the_right_files() {
     // And the setting is kept.
     let again = open_texts(&s.db, &s.storage, &s.thumbnails, s.dir.path()).await;
     assert!(!again.ocr_status().borrow().on);
+}
+
+/// A module's own index, such as Mail's.
+static NOTES: &[Migration] = &[Migration {
+    version: 1,
+    name: "Create the index",
+    sql: "CREATE VIRTUAL TABLE words USING fts5 (text)",
+}];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modules_have_indexes_of_their_own() {
+    let s = start().await;
+    let index = s.texts.module_index("notes", NOTES).await.unwrap();
+    index
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO words (text) VALUES ('Milk, eggs, and bread')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+    let found = |typed: &str| {
+        let query = Words::parse(typed).query();
+        index.read(move |conn| {
+            conn.prepare(&format!(
+                "SELECT {} FROM words WHERE words MATCH ?1",
+                texts::snippet_sql("words", 0)
+            ))?
+            .query_map([query], |row| row.get::<_, String>(0))?
+            .map(|line| line.map(|line| texts::pieces(&line)))
+            .collect::<Result<Vec<_>, rusqlite::Error>>()
+        })
+    };
+    let lines = found("egg").await.unwrap();
+    let matched: Vec<_> = lines[0].iter().filter(|piece| piece.matched).collect();
+    assert_eq!(matched[0].text, "eggs");
+    assert!(found("jam").await.unwrap().is_empty());
+
+    // It's the module's to fill again, so a damaged one is only emptied.
+    let path = s.dir.path().join("cache/tasks-search.db");
+    std::fs::write(
+        &path,
+        b"not a database, but long enough to look at".repeat(40),
+    )
+    .unwrap();
+    let index = s.texts.module_index("tasks", NOTES).await.unwrap();
+    let rows: i64 = index
+        .read(|conn| conn.query_row("SELECT count(*) FROM words", [], |row| row.get(0)))
+        .await
+        .map_err(|err: rusqlite::Error| err)
+        .unwrap();
+    assert_eq!(rows, 0);
 }

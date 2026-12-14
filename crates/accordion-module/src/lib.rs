@@ -122,6 +122,10 @@ pub struct Services {
     /// Where link pages are, such as `https://f8q2m.ourhome.dedyn.io`, while
     /// an admin has link sharing on (decision 22).
     pub link_origin: watch::Receiver<Option<String>>,
+    /// The server's address, such as `home.example.com`, once it has one.
+    /// It's what comes after the @ in the email addresses everyone has from
+    /// the start (decision 44).
+    pub server_address: watch::Receiver<Option<String>>,
 }
 
 /// What a module gives the server when it starts.

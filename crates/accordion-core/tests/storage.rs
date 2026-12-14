@@ -1505,14 +1505,17 @@ async fn module_contents_kept_for_a_person_count_toward_their_limit() {
         .change(vec![
             LinkChange::Folder("alex/new".into()),
             LinkChange::Link(path.clone(), hash),
-            LinkChange::Move(path.clone(), "alex/cur/two".into()),
             // Again, as after a stop partway.
+            LinkChange::Link(path.clone(), hash),
+            LinkChange::Move(path.clone(), "alex/cur/two".into()),
             LinkChange::Move(path.clone(), "alex/cur/two".into()),
             LinkChange::Remove(path),
         ])
         .await
         .unwrap();
     let shown = links.path().join("alex/cur/two");
+    let there = std::fs::read_dir(links.path().join("alex/cur")).unwrap();
+    assert_eq!(there.count(), 1);
     assert_eq!(std::fs::read(&shown).unwrap(), b"hello");
     assert_eq!(
         std::fs::metadata(&shown).unwrap().ino(),

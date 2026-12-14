@@ -104,9 +104,11 @@ pub(super) fn link(contents: &Path, path: &Path) -> io::Result<()> {
     let dir = create_parent(path)?;
     let temporary = dir.join(format!(".accordion-{}", random_name()));
     std::fs::hard_link(contents, &temporary)?;
-    std::fs::rename(&temporary, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })
+    let renamed = std::fs::rename(&temporary, path);
+    // When `path` links to the same contents already, renaming does
+    // nothing, and leaves the temporary name behind.
+    remove(&temporary)?;
+    renamed
 }
 
 pub(super) fn create_parent(path: &Path) -> io::Result<&Path> {

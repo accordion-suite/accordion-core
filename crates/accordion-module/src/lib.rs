@@ -54,6 +54,12 @@ pub trait Module: Send + Sync + 'static {
         &[]
     }
 
+    /// Whether the module is on until an admin says otherwise. One that isn't
+    /// ready for everyone starts off, so an update doesn't add it.
+    fn starts_on(&self) -> bool {
+        true
+    }
+
     /// How much space the module's data takes, for the **Modules** page, or
     /// `None` if it keeps none of its own or can't tell. The server asks
     /// while the module is off too, since turning it off keeps its data.

@@ -27,6 +27,32 @@ pub struct MailServer {
     pub host: String,
 }
 
+/// A TLSA record: how a mail server's certificate can be recognized, as
+/// DANE has it (RFC 7672).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tlsa {
+    /// 3 names the server's own certificate, 2 the authority that signed
+    /// it. SMTP doesn't use 0 and 1.
+    pub usage: u8,
+    /// 0 for the whole certificate, 1 for its public key.
+    pub selector: u8,
+    /// 0 for the bytes themselves, 1 for their SHA-256, 2 for SHA-512.
+    pub matching: u8,
+    pub data: Vec<u8>,
+}
+
+/// What DNSSEC says about a mail server's certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dane {
+    /// Signed records say how to recognize it, so the connection has to be
+    /// encrypted, with a certificate that matches one of them.
+    Records(Vec<Tlsa>),
+    /// Nothing signed says: the domain or the server's name isn't signed,
+    /// it has no TLSA records, or this computer's DNS servers can't check
+    /// signatures.
+    None,
+}
+
 /// Why a lookup found nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LookupError {
@@ -265,7 +291,14 @@ pub trait Internet: Send + Sync + 'static {
     /// The names an address says it has (its PTR records).
     fn names(&self, address: IpAddr) -> BoxFuture<Result<Vec<String>, LookupError>>;
 
-    /// Connects to a mail server.
+    /// What DNSSEC says about the certificate of `host`, one of the servers
+    /// that take mail for `domain`. Only a lookup that was signed all the
+    /// way counts, from `domain`'s MX records to the TLSA records at
+    /// `_25._tcp.{host}`. Fails when a signature doesn't check out, which
+    /// may be someone in between, so the message waits.
+    fn dane(&self, domain: &str, host: &str) -> BoxFuture<Result<Dane, LookupError>>;
+
+    /// Connects to a mail server, or to a relay on the port it asks for.
     fn connect(&self, to: SocketAddr) -> BoxFuture<io::Result<TcpStream>>;
 
     /// Fetches `address`, an `http` or `https` web address, for someone who
@@ -274,6 +307,12 @@ pub trait Internet: Send + Sync + 'static {
     /// again, and nothing is sent that could tell who asked: no cookies, no
     /// referrer. Fails with [`FetchError::TooBig`] past `max` bytes.
     fn fetch(&self, address: &str, max: usize) -> BoxFuture<Result<Fetched, FetchError>>;
+
+    /// Fetches `address` as it is, for a policy such as a domain's MTA-STS
+    /// one: only `https`, with a certificate that's valid for its name,
+    /// and a redirect counts as [`FetchError::Status`]. Otherwise as
+    /// [`Self::fetch`].
+    fn fetch_exactly(&self, address: &str, max: usize) -> BoxFuture<Result<Fetched, FetchError>>;
 }
 
 /// A server that reaches nothing, for tests and tools.
@@ -342,11 +381,19 @@ impl Internet for Offline {
         offline()
     }
 
+    fn dane(&self, _: &str, _: &str) -> BoxFuture<Result<Dane, LookupError>> {
+        offline()
+    }
+
     fn connect(&self, _: SocketAddr) -> BoxFuture<io::Result<TcpStream>> {
         Box::pin(async { Err(io::Error::new(io::ErrorKind::NetworkUnreachable, OFFLINE)) })
     }
 
     fn fetch(&self, _: &str, _: usize) -> BoxFuture<Result<Fetched, FetchError>> {
+        Box::pin(async { Err(FetchError::Failed(OFFLINE.to_owned())) })
+    }
+
+    fn fetch_exactly(&self, _: &str, _: usize) -> BoxFuture<Result<Fetched, FetchError>> {
         Box::pin(async { Err(FetchError::Failed(OFFLINE.to_owned())) })
     }
 }

@@ -470,8 +470,8 @@ pub enum Action {
     /// empty when it's off.
     PackChanged,
     /// An admin changed a domain mail is sent from (decision 44). Details:
-    /// `domain`, and `change`: `added`, `records`, `addresses`, `main`, or
-    /// `removed`.
+    /// `domain`, and `change`: `added`, `records`, `addresses`, `main`,
+    /// `receiving`, `not_receiving`, or `removed`.
     MailChanged,
 }
 

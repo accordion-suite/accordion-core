@@ -9,9 +9,11 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::BoxFuture;
 
@@ -80,6 +82,38 @@ pub struct Published {
     pub problem: Option<String>,
 }
 
+/// A connection that may be encrypted.
+pub trait Connection: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Connection for T {}
+
+/// Encrypts an incoming connection with the server's certificate, as a mail
+/// server does on STARTTLS. Gives back the encrypted connection and its TLS
+/// version, such as `TLSv1.3`.
+pub type Encrypt =
+    Arc<dyn Fn(TcpStream) -> BoxFuture<io::Result<(Box<dyn Connection>, String)>> + Send + Sync>;
+
+/// Another mail server, connecting to deliver mail here.
+pub struct Arrival {
+    pub stream: TcpStream,
+    /// Where it connects from.
+    pub from: SocketAddr,
+    /// Encryption, once the server has a certificate.
+    pub encrypt: Option<Encrypt>,
+}
+
+/// How listening for mail goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Receiving {
+    /// The port the server listens on, while it does: 25, unless a
+    /// developer chose another.
+    pub port: Option<u16>,
+    /// Whether the router forwards port 25 to the server, once it's said.
+    pub forwarded: Option<bool>,
+    /// Why the server can't listen, or the router doesn't forward.
+    pub problem: Option<String>,
+}
+
 /// The internet, as the server reaches it.
 pub trait Internet: Send + Sync + 'static {
     /// The DNS host that keeps the server's own records, such as
@@ -104,8 +138,34 @@ pub trait Internet: Send + Sync + 'static {
     /// them now, for checking a change.
     fn texts(&self, name: &str) -> BoxFuture<Result<Vec<String>, LookupError>>;
 
+    /// The TXT records at `name`, as the computer's resolver has them, for
+    /// checking where mail comes from.
+    fn lookup_texts(&self, name: &str) -> BoxFuture<Result<Vec<String>, LookupError>>;
+
     /// The servers that take mail for `domain`, in no order.
     fn mail_servers(&self, domain: &str) -> BoxFuture<Result<Vec<MailServer>, LookupError>>;
+
+    /// The servers that take mail for `domain`, as its own name servers
+    /// have them now, for checking a change.
+    fn mail_servers_now(&self, domain: &str) -> BoxFuture<Result<Vec<MailServer>, LookupError>>;
+
+    /// The MX records the DNS host has for `domain`.
+    fn mail_records(&self, domain: &str) -> BoxFuture<Result<Vec<MailServer>, RecordsError>>;
+
+    /// Makes `servers` the MX records for `domain`. One that's already
+    /// there stays as it is.
+    fn set_mail_records(
+        &self,
+        domain: &str,
+        servers: Vec<MailServer>,
+    ) -> BoxFuture<Result<(), RecordsError>>;
+
+    /// Listens for mail on port 25 and has the router forward it, handing
+    /// each connection to `arrivals`, or with `None`, stops.
+    fn receive(&self, arrivals: Option<mpsc::Sender<Arrival>>);
+
+    /// How listening for mail goes.
+    fn receiving(&self) -> watch::Receiver<Receiving>;
 
     fn addresses(&self, host: &str) -> BoxFuture<Result<Vec<IpAddr>, LookupError>>;
 
@@ -148,8 +208,30 @@ impl Internet for Offline {
         offline()
     }
 
+    fn lookup_texts(&self, _: &str) -> BoxFuture<Result<Vec<String>, LookupError>> {
+        offline()
+    }
+
     fn mail_servers(&self, _: &str) -> BoxFuture<Result<Vec<MailServer>, LookupError>> {
         offline()
+    }
+
+    fn mail_servers_now(&self, _: &str) -> BoxFuture<Result<Vec<MailServer>, LookupError>> {
+        offline()
+    }
+
+    fn mail_records(&self, _: &str) -> BoxFuture<Result<Vec<MailServer>, RecordsError>> {
+        Box::pin(async { Err(RecordsError::NotManaged) })
+    }
+
+    fn set_mail_records(&self, _: &str, _: Vec<MailServer>) -> BoxFuture<Result<(), RecordsError>> {
+        Box::pin(async { Err(RecordsError::NotManaged) })
+    }
+
+    fn receive(&self, _: Option<mpsc::Sender<Arrival>>) {}
+
+    fn receiving(&self) -> watch::Receiver<Receiving> {
+        watch::channel(Receiving::default()).1
     }
 
     fn addresses(&self, _: &str) -> BoxFuture<Result<Vec<IpAddr>, LookupError>> {

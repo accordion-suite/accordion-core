@@ -534,6 +534,15 @@ const COMMAND_LIMITS: Limits = Limits {
     output: 96 * 1024 * 1024,
 };
 
+/// What a command that talks with the server may use, apart from time,
+/// which its module chooses: enough to hold a large message and check it.
+const CONNECTED_LIMITS: Limits = Limits {
+    memory: 512 * 1024 * 1024,
+    cpu: Duration::from_secs(300),
+    time: Duration::from_secs(60),
+    output: 1024 * 1024,
+};
+
 /// How every MNG file starts.
 const MNG: &[u8] = b"\x8aMNG\r\n\x1a\n";
 
@@ -1674,6 +1683,33 @@ impl Thumbnails {
             input,
             &[],
             COMMAND_LIMITS,
+        )
+        .await
+    }
+
+    /// Runs one of a module's own commands in the sandbox with `connection`
+    /// as its standard input, for a command that talks with the server while
+    /// it works, such as Mail's receiver taking a message from another mail
+    /// server (decision 44). The command reads and writes the connection,
+    /// and can reach nothing else. It's stopped after `time`. Returns what it
+    /// writes to its standard output.
+    pub async fn run_connected(
+        &self,
+        args: &[&str],
+        connection: std::os::fd::OwnedFd,
+        time: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let limits = Limits {
+            time,
+            ..CONNECTED_LIMITS
+        };
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        self.work_within(
+            &self.inner.tools.launcher,
+            &args,
+            std::fs::File::from(connection),
+            &[],
+            limits,
         )
         .await
     }

@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -114,6 +114,99 @@ pub struct Receiving {
     pub problem: Option<String>,
 }
 
+/// Something fetched from a web address, such as a picture in a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetched {
+    /// What the other server said it is, such as `image/png`. Don't trust
+    /// it: look at the contents.
+    pub kind: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// Why nothing was fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchError {
+    /// The address isn't `http` or `https` on the usual port, or its name
+    /// leads to the server's own network or another that isn't public.
+    NotPublic,
+    /// It's bigger than asked for.
+    TooBig,
+    /// The other server answered with this status, after any redirects.
+    Status(u16),
+    /// Nobody answered, or the answer broke off.
+    Failed(String),
+}
+
+impl fmt::Display for FetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotPublic => f.write_str("That address isn't on the public internet."),
+            Self::TooBig => f.write_str("That's bigger than expected."),
+            Self::Status(status) => write!(f, "The other server answered {status}."),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+/// Whether `address` is on the public internet, rather than this computer,
+/// its network, or a range kept for something else. A web address in mail
+/// that leads anywhere else could reach a router or another server at home.
+pub fn is_public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_public_v4(address),
+        IpAddr::V6(address) => is_public_v6(address),
+    }
+}
+
+fn is_public_v4(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224)
+}
+
+fn is_public_v6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    // Ones that carry an IPv4 address count as it does.
+    let carried = |high: usize| {
+        let [a, b] = segments[high].to_be_bytes();
+        let [c, d] = segments[high + 1].to_be_bytes();
+        is_public_v4(Ipv4Addr::new(a, b, c, d))
+    };
+    match segments {
+        // Unspecified, loopback, and the old IPv4-compatible ones.
+        [0, 0, 0, 0, 0, 0, _, _] => false,
+        // IPv4-mapped.
+        [0, 0, 0, 0, 0, 0xffff, _, _] => carried(6),
+        // NAT64.
+        [0x64, 0xff9b, 0, 0, 0, 0, _, _] => carried(6),
+        [0x64, 0xff9b, 1, ..] => false,
+        // 6to4.
+        [0x2002, ..] => carried(1),
+        // Documentation, and the ranges kept for benchmarks and ORCHID.
+        [0x2001, 0xdb8, ..] => false,
+        [0x2001, 0x2, 0, ..] => false,
+        [0x2001, b, ..] if (0x10..0x30).contains(&b) => false,
+        [0x3fff, b, ..] if b < 0x1000 => false,
+        // Unique local, link-local, site-local, and multicast.
+        [a, ..] if a & 0xfe00 == 0xfc00 || a & 0xffc0 == 0xfe80 || a & 0xffc0 == 0xfec0 => false,
+        [a, ..] if a & 0xff00 == 0xff00 => false,
+        _ => true,
+    }
+}
+
 /// The internet, as the server reaches it.
 pub trait Internet: Send + Sync + 'static {
     /// The DNS host that keeps the server's own records, such as
@@ -174,6 +267,13 @@ pub trait Internet: Send + Sync + 'static {
 
     /// Connects to a mail server.
     fn connect(&self, to: SocketAddr) -> BoxFuture<io::Result<TcpStream>>;
+
+    /// Fetches `address`, an `http` or `https` web address, for someone who
+    /// shouldn't be seen fetching it themselves, such as a picture in a
+    /// message. Only public addresses are reached, each redirect is checked
+    /// again, and nothing is sent that could tell who asked: no cookies, no
+    /// referrer. Fails with [`FetchError::TooBig`] past `max` bytes.
+    fn fetch(&self, address: &str, max: usize) -> BoxFuture<Result<Fetched, FetchError>>;
 }
 
 /// A server that reaches nothing, for tests and tools.
@@ -244,5 +344,76 @@ impl Internet for Offline {
 
     fn connect(&self, _: SocketAddr) -> BoxFuture<io::Result<TcpStream>> {
         Box::pin(async { Err(io::Error::new(io::ErrorKind::NetworkUnreachable, OFFLINE)) })
+    }
+
+    fn fetch(&self, _: &str, _: usize) -> BoxFuture<Result<Fetched, FetchError>> {
+        Box::pin(async { Err(FetchError::Failed(OFFLINE.to_owned())) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_public_addresses_count() {
+        let public = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "125.253.35.50",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.32.0.1",
+            "192.0.1.1",
+            "223.255.255.255",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
+        ];
+        let private = [
+            "0.0.0.0",
+            "10.1.2.3",
+            "100.64.0.1",
+            "100.127.255.255",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.1.228",
+            "198.18.0.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            "224.0.0.1",
+            "239.255.255.250",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::1",
+            "2002:c0a8:101::1",
+            "2001:db8::1",
+            "2001:2::1",
+            "2001:20::1",
+            "3fff::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+        ];
+        for address in public {
+            assert!(is_public(address.parse().unwrap()), "{address}");
+        }
+        for address in private {
+            assert!(!is_public(address.parse().unwrap()), "{address}");
+        }
     }
 }

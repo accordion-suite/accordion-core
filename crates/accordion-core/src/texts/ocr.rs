@@ -20,7 +20,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use rusqlite::OptionalExtension;
@@ -1268,16 +1268,29 @@ impl Texts {
                 Ok(file)
             })
             .map_err(|err| format!("couldn't keep the picture to read: {err}"))?;
-        let files: Vec<PathBuf> = status
-            .languages
-            .iter()
-            .map(|language| self.inner.ocr_dir.join(language.file_name()))
-            .collect();
+        // Tesseract finds languages by folder, and a job's own user can't
+        // reach the server's, so they go into the job's folder.
+        let folder = self
+            .inner
+            .sandbox
+            .folder(&self.inner.scratch)
+            .await
+            .map_err(|err| format!("couldn't make a folder for Tesseract: {err}"))?;
+        let mut files = Vec::new();
+        for language in &status.languages {
+            let name = language.file_name();
+            let file = self.inner.ocr_dir.join(&name);
+            folder
+                .link(&file, &name)
+                .map_err(|err| format!("couldn't give Tesseract {name}: {err}"))?;
+            // Read where it is too, for a link that's symbolic.
+            files.push(file);
+        }
         let args: Vec<OsString> = vec![
             "stdin".into(),
             "stdout".into(),
             "--tessdata-dir".into(),
-            self.inner.ocr_dir.clone().into(),
+            folder.path().into(),
             "-l".into(),
             status.key().into(),
             "-c".into(),
@@ -1296,7 +1309,7 @@ impl Texts {
                 env: &[("OMP_THREAD_LIMIT", "1"), ("MALLOC_ARENA_MAX", "2")],
                 input,
                 read: &files,
-                folder: None,
+                folder: Some(&folder),
                 sockets: None,
                 limits: TESSERACT_LIMITS,
             })

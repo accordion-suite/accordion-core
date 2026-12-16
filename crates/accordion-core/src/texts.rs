@@ -151,8 +151,9 @@ static INDEX_MIGRATIONS: &[Migration] = &[Migration {
 }];
 
 /// The version of what reads text. Raise it when it can read files it
-/// couldn't before, so they get another try. 2 reads scans and pictures.
-pub const WORKER: u32 = 2;
+/// couldn't before, so they get another try. 2 reads scans and pictures,
+/// and 3 reads them through the worker service, which 2 couldn't.
+pub const WORKER: u32 = 3;
 
 /// The most text kept from each file, about 500 pages.
 pub const MAX_TEXT: usize = 1024 * 1024;

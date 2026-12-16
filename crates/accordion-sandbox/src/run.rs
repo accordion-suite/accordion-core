@@ -360,6 +360,18 @@ async fn start_in_service(
         }
         read.push(linked);
     }
+    // The worker service sees only `jobs/` of the data folder (decision 29),
+    // so a job told about anything else there, such as a folder of files it
+    // reads, would look for it and find nothing.
+    if let Some(arg) = args.iter().find(|arg| {
+        let path = Path::new(arg.as_os_str());
+        path.starts_with(&service.data) && !path.starts_with(&folder.path)
+    }) {
+        return Err(RunError::Start(io::Error::other(format!(
+            "the job names {}, which jobs can't see: put it in the job's folder",
+            Path::new(arg.as_os_str()).display()
+        ))));
+    }
     let run = wire::Run {
         program: job.program.to_owned(),
         args,

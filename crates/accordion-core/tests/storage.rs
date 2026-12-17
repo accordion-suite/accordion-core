@@ -1498,6 +1498,64 @@ async fn module_contents_kept_for_a_person_count_toward_their_limit() {
     assert!(matches!(failed, Err(Error::NotFound)), "{failed:?}");
     assert_eq!(storage.usage(alex).await.unwrap().used, 10);
 
+    // Many at once: all kept and counted, or none when they don't all fit.
+    let blobs = storage
+        .store_many_for(
+            alex,
+            "mail",
+            vec![
+                ("four".to_owned(), b"four".to_vec()),
+                ("five".to_owned(), b"hello".to_vec()),
+                ("six".to_owned(), b"six".to_vec()),
+            ],
+            |_, blobs| Ok::<_, Error>(blobs),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        blobs.iter().map(|blob| blob.size).collect::<Vec<_>>(),
+        [4, 5, 3]
+    );
+    assert_eq!(blobs[1].hash, hash);
+    assert_eq!(storage.usage(alex).await.unwrap().used, 22);
+    // Two more on disk, beside the three from earlier (two of them from
+    // stores that failed, which upkeep removes).
+    assert_eq!(blob_count(server.dir.path()), 5);
+    let mut read = String::new();
+    storage
+        .open_contents(blobs[2].hash)
+        .await
+        .unwrap()
+        .read_to_string(&mut read)
+        .await
+        .unwrap();
+    assert_eq!(read, "six");
+    storage.set_quota(alex, Some(25)).await.unwrap();
+    let full = storage
+        .store_many_for(
+            alex,
+            "mail",
+            vec![
+                ("seven".to_owned(), b"77".to_vec()),
+                ("eight".to_owned(), b"88".to_vec()),
+            ],
+            |_, _| Ok::<_, Error>(()),
+        )
+        .await;
+    assert!(matches!(full, Err(Error::QuotaFull)), "{full:?}");
+    assert_eq!(storage.usage(alex).await.unwrap().used, 22);
+    let failed = storage
+        .store_many_for(
+            alex,
+            "mail",
+            vec![("seven".to_owned(), b"7".to_vec())],
+            |_, _| Err::<(), _>(Error::NotFound),
+        )
+        .await;
+    assert!(matches!(failed, Err(Error::NotFound)), "{failed:?}");
+    assert_eq!(storage.usage(alex).await.unwrap().used, 22);
+    storage.set_quota(alex, None).await.unwrap();
+
     // A folder of links shows contents, and refuses to leave itself.
     let links = storage.link_folder("mail").unwrap();
     let path = PathBuf::from("alex/cur/one");

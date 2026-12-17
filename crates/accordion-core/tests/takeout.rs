@@ -811,3 +811,158 @@ async fn checks_what_it_is_asked_to_import() {
         .kind;
     assert!(matches!(kind, ItemKind::File { .. }));
 }
+
+/// Reads the test product's logs where they are in the archive, and keeps
+/// how many lines each had, as Mail does with Gmail's mail.
+struct LogsImporter;
+
+impl Importer for LogsImporter {
+    fn product(&self) -> &'static str {
+        "logs"
+    }
+
+    fn app(&self) -> &'static str {
+        "Logs"
+    }
+
+    fn brought(&self, count: u64) -> String {
+        format!("{count} lines from logs")
+    }
+
+    fn store<'a>(
+        &'a self,
+        item: &'a Unpacked,
+        importing: &'a Importing,
+    ) -> BoxFuture<'a, Result<Option<ItemId>, ItemError>> {
+        Box::pin(async move {
+            use tokio::io::AsyncBufReadExt;
+            let file = &item.files[0];
+            // It stays in the archive.
+            assert!(file.entry.is_some() && file.file.as_os_str().is_empty());
+            let (connection, streaming) = importing.stream(file, "takeout-lines", &[]).await?;
+            let mut read = tokio::io::BufReader::new(connection);
+            let (mut lines, mut bytes) = (0u64, 0u64);
+            let mut line = String::new();
+            while read.read_line(&mut line).await.unwrap() > 0 {
+                lines += 1;
+                bytes += line.trim().parse::<u64>().unwrap() + 1;
+                importing.progress(bytes as f64 / file.size as f64).await;
+                line.clear();
+            }
+            drop(read);
+            streaming.finish().await.map_err(ItemError::NotConverted)?;
+            importing.count_as(lines);
+            let top = importing.storage().top_folder(importing.person()).await?;
+            let name = item.fields["name"]
+                .as_str()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap();
+            let stored = importing
+                .create_file(
+                    top,
+                    &format!("{name}.count"),
+                    lines.to_string().as_bytes(),
+                    None,
+                )
+                .await?;
+            Ok(Some(stored.id))
+        })
+    }
+}
+
+/// A `.zip` part with a log bigger than a batch, and a `.tgz` with another.
+fn log_parts(dir: &Path) -> Vec<PathBuf> {
+    let zip = dir.join("logs-1.zip");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+    writer
+        .start_file("Takeout/Logs/big.log", SimpleFileOptions::default())
+        .unwrap();
+    for number in 0..20_000 {
+        writeln!(writer, "line {number}").unwrap();
+    }
+    writer.finish().unwrap();
+
+    let tgz = dir.join("logs-2.tgz");
+    let gz = GzEncoder::new(std::fs::File::create(&tgz).unwrap(), Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    for (name, contents) in [
+        ("Takeout/Logs/other.txt", &b"not a log"[..]),
+        ("Takeout/Logs/small.log", &b"one\ntwo\nthree\n"[..]),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        tar.append_data(&mut header, name, contents).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap();
+    vec![zip, tgz]
+}
+
+#[tokio::test]
+async fn reads_big_files_where_they_are_in_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("accordion.db")).unwrap();
+    let identity = Identity::new(db.clone()).await.unwrap();
+    let storage = Storage::open(db.clone(), identity.clone(), &dir.path().join("storage"))
+        .await
+        .unwrap();
+    let events = Events::open(db.clone()).await.unwrap();
+    // Batches far smaller than the big log, which is never unpacked.
+    let imports = Imports::open(db, storage.clone(), events.clone(), start(dir.path()))
+        .await
+        .unwrap()
+        .with_batch_bytes(1000);
+    let _registered = imports.add_importer(Arc::new(LogsImporter));
+    let person = identity
+        .create_user(NewUser {
+            username: "sam".into(),
+            display_name: "Sam".into(),
+            role: Role::User,
+            password: "correct horse".into(),
+        })
+        .await
+        .unwrap()
+        .id;
+    let top = storage.top_folder(person).await.unwrap();
+    let mut parts = Vec::new();
+    for path in log_parts(dir.path()) {
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        parts.push(storage.create_file(top, &name, file).await.unwrap().id);
+    }
+    let server = Server {
+        _dir: dir,
+        storage,
+        events,
+        imports,
+        person,
+        parts,
+    };
+    server
+        .imports
+        .start(person, &server.parts, &[Take::Product("logs".into())])
+        .await
+        .unwrap();
+    let import = server.run(None).await;
+    assert_eq!(import.state, State::Done, "{:?}", import.error);
+    assert_eq!((import.items, import.done, import.part), (Some(2), 2, None));
+    let top = server.storage.top_folder(person).await.unwrap();
+    let mut counts = BTreeMap::new();
+    for child in server.storage.children(top).await.unwrap() {
+        if child.name.ends_with(".count") {
+            counts.insert(child.name.clone(), server.text(child.id).await);
+        }
+    }
+    assert_eq!(
+        counts,
+        BTreeMap::from([
+            ("big.log.count".to_owned(), "20000".to_owned()),
+            ("small.log.count".to_owned(), "3".to_owned()),
+        ])
+    );
+    let report = server.text(import.report.unwrap()).await;
+    assert!(report.contains("- 20003 lines from logs\n"), "{report}");
+}

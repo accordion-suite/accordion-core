@@ -14,7 +14,7 @@
 //!
 //! Modules convert their own products. Each gives the reader a [`Product`],
 //! which runs in the sandbox, and stores what comes out itself. Folders no
-//! product claims, such as Gmail before Mail exists, come out file by file,
+//! product claims, such as Google Fit's, come out file by file,
 //! for **Unconverted**.
 
 pub mod archive;
@@ -30,7 +30,7 @@ use std::time::Duration;
 use accordion_sandbox::{Folder, Job, Limits, Sandbox, Workers};
 use serde_json::{Value, json};
 
-pub use imports::{Importer, Importing, Imports, ItemError, Registered, escape};
+pub use imports::{Importer, Importing, Imports, ItemError, Registered, Streaming, escape};
 pub use reader::COMMAND;
 
 /// A product a module converts, such as Keep. It runs in the sandbox, on
@@ -47,6 +47,13 @@ pub trait Product: Sync {
     /// The items in `folder`, if it's this product's. The folder's name
     /// follows the account's language, so only what's in it can say.
     fn plan(&self, folder: &ProductFolder) -> Option<Vec<Planned>>;
+
+    /// Whether files with `role` stay in the archive rather than being
+    /// unpacked, for a file too big to unpack first, such as Gmail's mail.
+    /// The importer reads one with [`Importing::stream`].
+    fn streams(&self, _role: &str) -> bool {
+        false
+    }
 }
 
 /// One top-level folder of an export, such as `Takeout/Keep`.
@@ -164,9 +171,13 @@ pub struct UnpackedFile {
     pub role: String,
     /// Its path in the archive, such as `Takeout/Keep/photo.jpg`.
     pub path: String,
-    /// Where it was unpacked, until the batch is dropped.
+    /// Where it was unpacked, until the batch is dropped. Empty for a file
+    /// left in the archive.
     pub file: PathBuf,
     pub size: u64,
+    /// For a file left in the archive ([`Product::streams`]), its entry,
+    /// for [`Importing::stream`].
+    pub entry: Option<usize>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -327,6 +338,46 @@ impl Takeout {
         })
     }
 
+    /// Runs a module's own `command` in the sandbox on the file `entry` of
+    /// the export's `parts`, with `connection` as its standard input, which
+    /// it reads and writes to talk with the server. The command gets `args`,
+    /// then the entry and the parts, for [`read_entry`].
+    pub(crate) async fn stream(
+        &self,
+        command: &str,
+        args: &[&str],
+        entry: usize,
+        parts: &[PathBuf],
+        connection: std::fs::File,
+    ) -> Result<(), Error> {
+        let mut all: Vec<OsString> = vec![command.into()];
+        all.extend(args.iter().map(OsString::from));
+        all.push(entry.to_string().into());
+        all.extend(parts.iter().map(|part| part.as_os_str().to_owned()));
+        self.inner
+            .sandbox
+            .run(Job {
+                program: &self.inner.launcher,
+                args: &all,
+                env: &[("MALLOC_ARENA_MAX", "2")],
+                input: connection,
+                read: parts,
+                folder: None,
+                sockets: None,
+                limits: LIMITS,
+            })
+            .await
+            .map(drop)
+            .map_err(|err| match err {
+                accordion_sandbox::RunError::Failed { message, .. }
+                    if !message.trim().is_empty() =>
+                {
+                    Error::Unreadable(message.trim().to_owned())
+                }
+                err => Error::Failed(err.to_string()),
+            })
+    }
+
     async fn run(
         &self,
         args: &[OsString],
@@ -356,6 +407,26 @@ impl Takeout {
                 err => Error::Failed(err.to_string()),
             })
     }
+}
+
+/// For a module's command that [`Importing::stream`] runs, in the sandbox:
+/// hands `read` the file its arguments name, which are the entry and then
+/// the export's parts, as `stream` gives them.
+pub fn read_entry<T>(
+    args: &[OsString],
+    read: impl FnOnce(&mut dyn std::io::Read) -> Result<T, String>,
+) -> Result<T, String> {
+    let [entry, parts @ ..] = args else {
+        return Err("Usage: <entry> <part>...".to_owned());
+    };
+    let entry: usize = entry
+        .to_str()
+        .and_then(|entry| entry.parse().ok())
+        .ok_or_else(|| "The entry isn't a number.".to_owned())?;
+    let paths: Vec<PathBuf> = parts.iter().map(PathBuf::from).collect();
+    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let mut export = archive::Export::open(&paths, &|_, _| false).map_err(|err| err.to_string())?;
+    export.read_entry(entry, read)
 }
 
 /// Products' IDs for the reader, separated by commas.
@@ -433,12 +504,21 @@ fn read_unpacked(value: &Value, folder: &Path) -> Option<Unpacked> {
         .as_array()?
         .iter()
         .map(|file| {
+            let size = file.get("size")?.as_u64()?;
+            if let Some(entry) = file.get("entry") {
+                return Some(UnpackedFile {
+                    role: text(file, "role")?,
+                    path: text(file, "path")?,
+                    file: PathBuf::new(),
+                    size,
+                    entry: Some(usize::try_from(entry.as_u64()?).ok()?),
+                });
+            }
             let name = text(file, "name")?;
             if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
             }
             let path = folder.join(&name);
-            let size = file.get("size")?.as_u64()?;
             let made = path.symlink_metadata().ok()?;
             if !made.is_file() || made.len() != size {
                 return None;
@@ -448,6 +528,7 @@ fn read_unpacked(value: &Value, folder: &Path) -> Option<Unpacked> {
                 path: text(file, "path")?,
                 file: path,
                 size,
+                entry: None,
             })
         })
         .collect::<Option<_>>()?;

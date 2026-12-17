@@ -2639,6 +2639,99 @@ impl Storage {
         result
     }
 
+    /// [`Storage::store_for`] for many contents at once, such as messages
+    /// being imported: each `(key, contents)` is kept under its new key, and
+    /// all are flushed to disk together, which is far quicker than one at a
+    /// time. `and` gets their blobs in the same order, in the same
+    /// transaction. If it fails, or they don't all fit in `owner`'s limit,
+    /// none are kept.
+    pub async fn store_many_for<T, E, F>(
+        &self,
+        owner: UserId,
+        module: &'static str,
+        contents: Vec<(String, Vec<u8>)>,
+        and: F,
+    ) -> Result<T, E>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>, Vec<Blob>) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: From<Error> + From<rusqlite::Error> + Send + 'static,
+    {
+        let (keys, bytes): (Vec<String>, Vec<Vec<u8>>) = contents.into_iter().unzip();
+        let received = self
+            .on_disk(move |blobs| blobs.receive_many(&bytes))
+            .await?;
+        let paths: Vec<PathBuf> = received.iter().map(|r| r.path.clone()).collect();
+        let blobs: Vec<Blob> = received.iter().map(|r| r.blob).collect();
+        let result = async {
+            let _changes = self.inner.changes.lock().await;
+            let hashes: Vec<ContentHash> = blobs.iter().map(|blob| blob.hash).collect();
+            // Contents the integrity check found damaged are replaced, as
+            // `keep` does for one.
+            let damaged: Vec<ContentHash> = self
+                .inner
+                .db
+                .read(move |conn| {
+                    let mut find = conn.prepare_cached(
+                        "SELECT 1 FROM storage_blobs WHERE hash = ?1 AND damage IS NOT NULL",
+                    )?;
+                    let mut damaged = Vec::new();
+                    for hash in hashes {
+                        if find.exists([&hash.0[..]])? {
+                            damaged.push(hash);
+                        }
+                    }
+                    Ok::<_, Error>(damaged)
+                })
+                .await?;
+            let repaired = !damaged.is_empty();
+            let uploads: Vec<(PathBuf, ContentHash)> = received
+                .iter()
+                .map(|r| (r.path.clone(), r.blob.hash))
+                .collect();
+            let stored = self
+                .on_disk(move |disk| {
+                    for hash in damaged {
+                        disk.remove(hash)?;
+                    }
+                    disk.keep_many(&uploads)
+                })
+                .await?;
+            let value = self
+                .inner
+                .db
+                .write(move |tx| {
+                    let total = blobs
+                        .iter()
+                        .map(|blob| blob.size)
+                        .fold(0u64, u64::saturating_add);
+                    check_space(tx, owner, total, None)?;
+                    let mut refer = tx.prepare_cached(concat!(
+                        "INSERT INTO storage_blob_refs (module, key, blob, owner_id, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ",
+                        sql_now!(),
+                        ")"
+                    ))?;
+                    for ((blob, stored), key) in blobs.iter().zip(&stored).zip(&keys) {
+                        insert_blob(tx, *blob, *stored)?;
+                        refer.execute((module, key, &blob.hash.0[..], owner.as_uuid()))?;
+                    }
+                    drop(refer);
+                    and(tx, blobs)
+                })
+                .await?;
+            if repaired {
+                self.show_repair().await;
+            }
+            Ok(value)
+        }
+        .await;
+        for path in paths {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        result
+    }
+
     /// A folder of hard links to stored contents that a module keeps for
     /// people to read without Accordion, such as Mail's Maildir. It's
     /// `name` in the storage folder. Backups leave it out, so the module

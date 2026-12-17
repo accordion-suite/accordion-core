@@ -13,13 +13,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use accordion_types::{ItemId, UserId};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use super::{FolderFound, Plan, Take, Takeout, Unpacked, UnpackedFile};
@@ -32,10 +32,11 @@ use crate::time_zone::TimeZones;
 
 const OWNER: &str = "takeout";
 
-static MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "Create Takeout's import tables",
-    sql: "
+static MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "Create Takeout's import tables",
+        sql: "
     -- One row for each import someone started.
     CREATE TABLE takeout_imports (
         id BLOB PRIMARY KEY,
@@ -93,7 +94,17 @@ static MIGRATIONS: &[Migration] = &[Migration {
         PRIMARY KEY (import_id, line)
     ) STRICT, WITHOUT ROWID;
 ",
-}];
+    },
+    Migration {
+        version: 2,
+        name: "Show how far a long item has come",
+        sql: "
+    -- How far through the item it's on the import is, from 0 to 1, for an
+    -- item that takes a while, such as Gmail's mail. NULL for most.
+    ALTER TABLE takeout_imports ADD COLUMN part REAL;
+",
+    },
+];
 
 /// How much one batch unpacks. Each batch reads a `.tgz` from its start, so
 /// bigger batches mean fewer passes, and more room taken while one waits.
@@ -261,7 +272,7 @@ impl State {
 }
 
 /// An import someone started.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Import {
     pub id: Uuid,
     pub state: State,
@@ -269,6 +280,9 @@ pub struct Import {
     pub items: Option<u64>,
     /// How many items it has handled so far.
     pub done: u64,
+    /// How far through the next item it is, from 0 to 1, for an item that
+    /// takes a while, such as Gmail's mail.
+    pub part: Option<f64>,
     pub started_at: String,
     pub finished_at: Option<String>,
     /// Why it stopped, when it failed.
@@ -521,7 +535,8 @@ impl Imports {
             .db
             .read(move |conn| {
                 let mut statement = conn.prepare(
-                    "SELECT id, state, items, done, started_at, finished_at, error, report_id
+                    "SELECT id, state, items, done, started_at, finished_at, error, report_id,
+                            part
                      FROM takeout_imports WHERE user_id = ?1
                      ORDER BY started_at DESC LIMIT ?2",
                 )?;
@@ -537,6 +552,7 @@ impl Imports {
                             finished_at: row.get(5)?,
                             error: row.get(6)?,
                             report: row.get::<_, Option<Uuid>>(7)?.map(ItemId::from_uuid),
+                            part: row.get(8)?,
                         })
                     })?
                     .collect::<Result<_, _>>()?;
@@ -629,7 +645,8 @@ impl Imports {
         mut job: Job,
         mut stopped: Pin<&mut impl Future<Output = ()>>,
     ) -> Result<Ran, Error> {
-        let importing = Importing::new(self.inner.storage.clone(), job.person);
+        let importing = Importing::new(self.inner.storage.clone(), job.person)
+            .for_import(self.inner.db.clone(), job.id);
         if job.canceling {
             return self.finish(&job, &importing, State::Canceled, None).await;
         }
@@ -674,6 +691,10 @@ impl Imports {
                     .to_owned(),
             )));
         };
+        let _ = importing.source.set(Source {
+            takeout: self.inner.takeout.clone(),
+            parts: paths.clone(),
+        });
         let (owned, take) = (job.products.clone(), job.take.clone());
         let products: Vec<&str> = owned.iter().map(String::as_str).collect();
 
@@ -751,7 +772,29 @@ impl Imports {
                     return Ok(Some(Ending::Canceled));
                 }
                 let position = start + offset as u64;
-                if let Some(why) = self.bring(job, importing, item, position).await? {
+                let id = job.id;
+                let bring = self.bring(job, importing, item, position);
+                let mut bring = pin!(bring);
+                // An item that takes a while, such as Gmail's mail, stops
+                // where it is when the server stops or the person cancels.
+                let brought = loop {
+                    tokio::select! {
+                        brought = &mut bring => break brought?,
+                        () = stopped.as_mut() => {
+                            importing.stopping.send_replace(true);
+                            bring.await?;
+                            return Ok(None);
+                        }
+                        () = tokio::time::sleep(CANCEL_CHECK) => {
+                            if self.canceling(id).await? {
+                                importing.stopping.send_replace(true);
+                                bring.await?;
+                                return Ok(Some(Ending::Canceled));
+                            }
+                        }
+                    }
+                };
+                if let Some(why) = brought {
                     return Ok(Some(Ending::Failed(why)));
                 }
             }
@@ -862,13 +905,17 @@ impl Imports {
             },
         };
 
+        let by = match &outcome {
+            Outcome::Brought(_) => importing.counted.lock().expect("count lock").take(),
+            _ => None,
+        };
         let counted = match &outcome {
             Outcome::Brought(_) => format!("brought/{product}"),
             Outcome::NotConverted => format!("not_converted/{product}"),
             Outcome::Kept(folder) => format!("kept/{folder}"),
             Outcome::Already => "already".to_owned(),
         };
-        *job.counts.entry(counted).or_default() += 1;
+        *job.counts.entry(counted).or_default() += by.unwrap_or(1);
         let counts = serde_json::to_string(&job.counts).unwrap_or_default();
         let record = match outcome {
             Outcome::Already => None,
@@ -896,7 +943,8 @@ impl Imports {
                     )?;
                 }
                 tx.execute(
-                    "UPDATE takeout_imports SET done = done + 1, counts = ?2 WHERE id = ?1",
+                    "UPDATE takeout_imports SET done = done + 1, counts = ?2, part = NULL
+                     WHERE id = ?1",
                     (id, &counts),
                 )?;
                 add_lines(tx, id, &lines)?;
@@ -1244,7 +1292,47 @@ pub struct Importing {
     lines: Mutex<Vec<(String, String)>>,
     /// Folders found or made, by their parent and name.
     folders: tokio::sync::Mutex<HashMap<(ItemId, String), ItemId>>,
+    /// The import's record, for [`Importing::progress`].
+    import: Option<(Database, Uuid)>,
+    /// The export, for [`Importing::stream`].
+    source: OnceLock<Source>,
+    /// What the item being stored counts as, for the report.
+    counted: Mutex<Option<u64>>,
+    /// When progress was last saved.
+    progressed: Mutex<Option<Instant>>,
+    /// Set when the server is stopping, or the person canceled.
+    stopping: watch::Sender<bool>,
 }
+
+/// The export an import reads.
+struct Source {
+    takeout: Takeout,
+    parts: Vec<PathBuf>,
+}
+
+/// A module's command reading a file left in the archive, from
+/// [`Importing::stream`].
+pub struct Streaming {
+    job: tokio::task::JoinHandle<Result<(), super::Error>>,
+}
+
+impl Streaming {
+    /// Waits for the command to end, once its connection is dropped. Why it
+    /// failed, in Markdown, if it did.
+    pub async fn finish(self) -> Result<(), String> {
+        match self.job.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(escape(&err.to_string())),
+            Err(_) => Err("Accordion couldn't read the file.".to_owned()),
+        }
+    }
+}
+
+/// How often an item that takes a while checks whether it was canceled.
+const CANCEL_CHECK: Duration = Duration::from_secs(1);
+
+/// How often an item's progress is saved, at most.
+const PROGRESS_EVERY: Duration = Duration::from_secs(2);
 
 impl Importing {
     fn new(storage: Storage, person: UserId) -> Self {
@@ -1253,6 +1341,92 @@ impl Importing {
             storage: storage.acting_as(Actor::person(person, Via::Server)),
             lines: Mutex::new(Vec::new()),
             folders: tokio::sync::Mutex::new(HashMap::new()),
+            import: None,
+            source: OnceLock::new(),
+            counted: Mutex::new(None),
+            progressed: Mutex::new(None),
+            stopping: watch::Sender::new(false),
+        }
+    }
+
+    fn for_import(mut self, db: Database, id: Uuid) -> Self {
+        self.import = Some((db, id));
+        self
+    }
+
+    /// Runs the module's own `command` in the sandbox on `file`, one its
+    /// product left in the archive ([`super::Product::streams`]). The
+    /// command reads it with [`super::read_entry`], and talks with the
+    /// server through the connection returned, its standard input.
+    pub async fn stream(
+        &self,
+        file: &UnpackedFile,
+        command: &str,
+        args: &[&str],
+    ) -> Result<(tokio::net::UnixStream, Streaming), ItemError> {
+        let (Some(entry), Some(source)) = (file.entry, self.source.get()) else {
+            return Err(ItemError::NotConverted(
+                "Accordion couldn't find the file in the archives.".to_owned(),
+            ));
+        };
+        let stop = |err: std::io::Error| ItemError::Stop(escape(&err.to_string()));
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(stop)?;
+        ours.set_nonblocking(true).map_err(stop)?;
+        let connection = tokio::net::UnixStream::from_std(ours).map_err(stop)?;
+        let theirs = std::fs::File::from(std::os::fd::OwnedFd::from(theirs));
+        let takeout = source.takeout.clone();
+        let parts = source.parts.clone();
+        let command = command.to_owned();
+        let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+        let job = tokio::spawn(async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            takeout.stream(&command, &args, entry, &parts, theirs).await
+        });
+        Ok((connection, Streaming { job }))
+    }
+
+    /// Notes how far through the item being stored it is, from 0 to 1, for
+    /// one that takes a while. It's saved every couple of seconds.
+    pub async fn progress(&self, part: f64) {
+        let Some((db, id)) = &self.import else {
+            return;
+        };
+        {
+            let mut last = self.progressed.lock().expect("progress lock");
+            if last.is_some_and(|last| last.elapsed() < PROGRESS_EVERY) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let (id, person, part) = (*id, self.person, part.clamp(0.0, 1.0));
+        let saved = db
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE takeout_imports SET part = ?2 WHERE id = ?1",
+                    (id, part),
+                )?;
+                db::hint(Hint::person(live::TAKEOUT_IMPORTS, person));
+                Ok::<_, Error>(())
+            })
+            .await;
+        if let Err(err) = saved {
+            tracing::warn!(%err, "couldn't save an import's progress");
+        }
+    }
+
+    /// Says how many things the item being stored brought, such as the
+    /// messages in Gmail's mail, for the report. Otherwise it's one.
+    pub fn count_as(&self, count: u64) {
+        *self.counted.lock().expect("count lock") = Some(count);
+    }
+
+    /// Ends when the import has to stop, so an item that takes a while can
+    /// stop where it is: the server is stopping, and the import starts
+    /// again from that item, or the person canceled.
+    pub fn stopping(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut stopping = self.stopping.subscribe();
+        async move {
+            let _ = stopping.wait_for(|&stopping| stopping).await;
         }
     }
 

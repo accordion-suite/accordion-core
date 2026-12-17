@@ -158,6 +158,54 @@ impl Blobs {
         }
     }
 
+    /// Writes each of `contents` to a new file under `uploads/`, then
+    /// flushes them all at once, which is far quicker than one at a time
+    /// for many small files, such as messages being imported. It blocks.
+    pub(crate) fn receive_many(&self, contents: &[Vec<u8>]) -> io::Result<Vec<Received>> {
+        let mut received = Vec::with_capacity(contents.len());
+        let result = (|| {
+            for bytes in contents {
+                let path = self.uploads.join(format!("{}.part", random_name()));
+                let blob = Blob {
+                    hash: ContentHash(Sha256::digest(bytes).into()),
+                    size: bytes.len() as u64,
+                };
+                std::fs::write(&path, bytes)?;
+                received.push(Received { path, blob });
+            }
+            sync_filesystem(&self.uploads)
+        })();
+        match result {
+            Ok(()) => Ok(received),
+            Err(err) => {
+                for received in &received {
+                    let _ = std::fs::remove_file(&received.path);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// [`Blobs::keep`] for many uploads, flushing the folders once at the
+    /// end. Returns whether each stored new contents. It blocks.
+    pub(crate) fn keep_many(&self, uploads: &[(PathBuf, ContentHash)]) -> io::Result<Vec<bool>> {
+        let mut stored = Vec::with_capacity(uploads.len());
+        for (upload, hash) in uploads {
+            let path = self.path(*hash);
+            if path.exists() {
+                std::fs::remove_file(upload)?;
+                stored.push(false);
+                continue;
+            }
+            std::fs::set_permissions(upload, std::fs::Permissions::from_mode(0o400))?;
+            std::fs::create_dir_all(path.parent().expect("blob paths have a parent"))?;
+            std::fs::rename(upload, &path)?;
+            stored.push(true);
+        }
+        sync_filesystem(&self.blobs)?;
+        Ok(stored)
+    }
+
     /// Moves the finished upload at `upload` into `blobs/` under `hash`, or
     /// drops it if the same contents are already there. Returns whether it
     /// stored new contents. It blocks, so call it from `spawn_blocking`.
@@ -280,6 +328,26 @@ pub(crate) fn random_name() -> String {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("the OS random number generator failed");
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Flushes everything written to the filesystem that holds `path`: file
+/// contents, new names, and folders, in one call.
+fn sync_filesystem(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let folder = std::fs::File::open(path)?;
+    // SAFETY: the descriptor is open for as long as `folder` lives.
+    #[cfg(target_os = "linux")]
+    let failed = unsafe { libc::syncfs(folder.as_raw_fd()) } != 0;
+    #[cfg(not(target_os = "linux"))]
+    let failed = unsafe { libc::fsync(folder.as_raw_fd()) } != 0 || {
+        // SAFETY: sync takes nothing and can't fail.
+        unsafe { libc::sync() };
+        false
+    };
+    if failed {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -283,9 +283,21 @@ fn unpack(
         batch.push((planning, item));
     }
     let next = start + batch.len();
+    let streamed = |planning: &Planning, file: &PlannedFile| {
+        planning.product.is_some_and(|id| {
+            products
+                .iter()
+                .any(|product| product.id() == id && product.streams(&file.role))
+        })
+    };
     let ids: HashSet<usize> = batch
         .iter()
-        .flat_map(|(_, item)| item.files.iter().map(|file| file.entry))
+        .flat_map(|(planning, item)| {
+            item.files
+                .iter()
+                .filter(|file| !streamed(planning, file))
+                .map(|file| file.entry)
+        })
         .collect();
     let lines: Vec<Value> = batch
         .iter()
@@ -295,12 +307,20 @@ fn unpack(
                 .iter()
                 .filter_map(|file| {
                     let entry = read.export.entries.get(file.entry)?;
-                    Some(json!({
-                        "role": file.role,
-                        "path": entry.path,
-                        "name": entry.id.to_string(),
-                        "size": entry.size,
-                    }))
+                    Some(match streamed(planning, file) {
+                        true => json!({
+                            "role": file.role,
+                            "path": entry.path,
+                            "entry": entry.id,
+                            "size": entry.size,
+                        }),
+                        false => json!({
+                            "role": file.role,
+                            "path": entry.path,
+                            "name": entry.id.to_string(),
+                            "size": entry.size,
+                        }),
+                    })
                 })
                 .collect();
             json!({

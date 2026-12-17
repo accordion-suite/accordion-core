@@ -335,6 +335,45 @@ impl Export {
         Ok(())
     }
 
+    /// Hands `read` the contents of the file entry `id`, as a reader that
+    /// fails if the file holds more or less than its listing said, for a
+    /// file too big to unpack first, such as Gmail's mail.
+    pub(crate) fn read_entry<T>(
+        &mut self,
+        id: usize,
+        read: impl FnOnce(&mut dyn Read) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let entry = self
+            .entries
+            .get(id)
+            .filter(|entry| !entry.folder)
+            .ok_or_else(|| format!("the export has no file {id}"))?
+            .clone();
+        let damaged = |message: String| format!("part {} is damaged: {message}", entry.part);
+        match &mut self.parts[entry.part].reader {
+            Reader::Zip(zip) => {
+                let file = zip
+                    .by_index(entry.index)
+                    .map_err(|err| damaged(err.to_string()))?;
+                read(&mut Exact::new(file, entry.size))
+            }
+            Reader::Tgz(file) => {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|err| damaged(err.to_string()))?;
+                let gz = flate2::read::MultiGzDecoder::new(BufReader::new(&*file));
+                let mut tar = tar::Archive::new(gz);
+                let entries = tar.entries().map_err(|err| damaged(err.to_string()))?;
+                for (index, found) in entries.enumerate() {
+                    let found = found.map_err(|err| damaged(err.to_string()))?;
+                    if index == entry.index {
+                        return read(&mut Exact::new(found, entry.size));
+                    }
+                }
+                Err(damaged("it ended before the file".to_owned()))
+            }
+        }
+    }
+
     fn copy_zip(
         &mut self,
         number: usize,
@@ -367,6 +406,36 @@ fn copy_exactly(reader: impl Read, size: u64, out: &mut dyn Write) -> io::Result
         )));
     }
     Ok(())
+}
+
+/// Reads exactly `size` bytes, as the archive's listing said: one byte
+/// more, as in a zip bomb, or the end coming early, is an error.
+struct Exact<R> {
+    inner: io::Take<R>,
+    left: u64,
+}
+
+impl<R: Read> Exact<R> {
+    fn new(inner: R, size: u64) -> Self {
+        Self {
+            inner: inner.take(size + 1),
+            left: size,
+        }
+    }
+}
+
+impl<R: Read> Read for Exact<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        if read as u64 > self.left {
+            return Err(io::Error::other("a file held more than its listing said"));
+        }
+        if read == 0 && self.left > 0 && !buffer.is_empty() {
+            return Err(io::Error::other("a file held less than its listing said"));
+        }
+        self.left -= read as u64;
+        Ok(read)
+    }
 }
 
 fn new_file(folder: &Path, id: usize) -> io::Result<File> {

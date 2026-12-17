@@ -18,8 +18,9 @@ fn main() {
             std::process::exit(thumbnails::book::main(args));
         }
         Some(command) if command == takeout::COMMAND => {
-            std::process::exit(takeout::reader::main(args, &[&Notes]));
+            std::process::exit(takeout::reader::main(args, &[&Notes, &Logs]));
         }
+        Some(command) if command == LINES => std::process::exit(lines(args)),
         _ => accordion_sandbox::main(),
     }
 }
@@ -86,5 +87,67 @@ impl Product for Notes {
             });
         }
         (!items.is_empty()).then_some(items)
+    }
+}
+
+/// A product whose files stay in the archive, for the tests: each `.log`
+/// file is an item, read through [`LINES`].
+struct Logs;
+
+impl Product for Logs {
+    fn id(&self) -> &'static str {
+        "logs"
+    }
+
+    fn wants(&self, _path: &str) -> bool {
+        false
+    }
+
+    fn plan(&self, folder: &ProductFolder) -> Option<Vec<Planned>> {
+        let items: Vec<Planned> = folder
+            .entries
+            .iter()
+            .filter(|entry| entry.path.ends_with(".log"))
+            .map(|entry| Planned {
+                key: format!("{} {}", entry.path, entry.size),
+                fields: json!({ "name": entry.path }),
+                files: vec![PlannedFile {
+                    role: "log".to_owned(),
+                    entry: entry.id,
+                }],
+            })
+            .collect();
+        (!items.is_empty()).then_some(items)
+    }
+
+    fn streams(&self, role: &str) -> bool {
+        role == "log"
+    }
+}
+
+/// Reads a log left in the archive and writes each of its lines' lengths
+/// to its standard input, which is a connection to the server.
+const LINES: &str = "takeout-lines";
+
+fn lines(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    use std::io::{BufRead, Write};
+    use std::os::fd::FromRawFd;
+    let args: Vec<_> = args.collect();
+    // SAFETY: the sandbox gives the connection as standard input, which
+    // nothing else here uses.
+    let mut server = unsafe { std::fs::File::from_raw_fd(0) };
+    let result = takeout::read_entry(&args, |file| {
+        for line in std::io::BufReader::new(file).split(b'\n') {
+            let line = line.map_err(|err| err.to_string())?;
+            writeln!(server, "{}", line.len()).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("{message}");
+            1
+        }
     }
 }

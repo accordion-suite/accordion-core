@@ -15,7 +15,7 @@ publish.workspace = true
 # suite builds one copy.
 base64 = "0.23.1"
 bytes = "1.12.1"
-gotatun = { version = "0.10.2", default-features = false, features = ["device", "ring"] }
+gotatun = { version = "0.11.0", default-features = false, features = ["device", "ring"] }
 http-body-util = "0.1.5"
 # The same versions and features as the server's update check, so the suite
 # builds one copy.
@@ -27,7 +27,7 @@ ipnetwork = "0.21.1"
 # version and features as core.
 jiff = { version = "1.0.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 ring = "0.17.14"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

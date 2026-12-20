@@ -908,6 +908,10 @@ fn wordless_photo(dir: &Path) -> Vec<u8> {
             "1200",
             "--sigma",
             "40",
+            // The same noise every run: random noise now and then holds
+            // something Tesseract reads as a word.
+            "--seed",
+            "1",
         ],
         vec!["gaussblur", &path("noise.v"), &path("sky.jpg"), "6"],
     ] {

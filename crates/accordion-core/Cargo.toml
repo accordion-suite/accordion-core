@@ -26,7 +26,7 @@ getrandom = "0.4.3"
 html5ever = "0.40.1"
 jiff = { version = "1.0.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 libc = "0.2.190"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 rusqlite = { version = "0.44.0", features = ["backup", "bundled", "uuid"] }
 # For reading a REST backup server's certificate, to pin it. The same versions
 # and features as the gateway, so the server builds one copy.

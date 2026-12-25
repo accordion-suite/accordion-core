@@ -128,6 +128,36 @@ pub struct Arrival {
     pub encrypt: Option<Encrypt>,
 }
 
+/// What a mail app connects for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppService {
+    /// Reading mail over IMAP, on port 993.
+    Imap,
+}
+
+/// A mail app connecting, such as Thunderbird or a phone's own, from the
+/// home network.
+pub struct AppVisit {
+    pub service: AppService,
+    /// Encrypted already, since encryption comes first on these ports.
+    pub stream: Box<dyn Connection>,
+    /// Where it connects from.
+    pub from: SocketAddr,
+    /// The TLS version, such as `TLSv1.3`, or `None` on a developer's own
+    /// unencrypted port.
+    pub encrypted: Option<String>,
+}
+
+/// How listening for mail apps goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppsListening {
+    /// The IMAP port, while the server listens on it: 993, unless a
+    /// developer chose another.
+    pub imap: Option<u16>,
+    /// Why the server can't listen.
+    pub problem: Option<String>,
+}
+
 /// How listening for mail goes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Receiving {
@@ -286,6 +316,14 @@ pub trait Internet: Send + Sync + 'static {
     /// How listening for mail goes.
     fn receiving(&self) -> watch::Receiver<Receiving>;
 
+    /// Listens for mail apps on the ports [`AppService`] names, handing
+    /// each connection to `visits`, or with `None`, stops. The router
+    /// doesn't forward these ports.
+    fn serve_apps(&self, visits: Option<mpsc::Sender<AppVisit>>);
+
+    /// How listening for mail apps goes.
+    fn apps(&self) -> watch::Receiver<AppsListening>;
+
     fn addresses(&self, host: &str) -> BoxFuture<Result<Vec<IpAddr>, LookupError>>;
 
     /// The names an address says it has (its PTR records).
@@ -371,6 +409,12 @@ impl Internet for Offline {
 
     fn receiving(&self) -> watch::Receiver<Receiving> {
         watch::channel(Receiving::default()).1
+    }
+
+    fn serve_apps(&self, _: Option<mpsc::Sender<AppVisit>>) {}
+
+    fn apps(&self) -> watch::Receiver<AppsListening> {
+        watch::channel(AppsListening::default()).1
     }
 
     fn addresses(&self, _: &str) -> BoxFuture<Result<Vec<IpAddr>, LookupError>> {

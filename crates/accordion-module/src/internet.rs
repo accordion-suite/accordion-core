@@ -116,8 +116,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Connection for T {}
 /// Encrypts an incoming connection with the server's certificate, as a mail
 /// server does on STARTTLS. Gives back the encrypted connection and its TLS
 /// version, such as `TLSv1.3`.
-pub type Encrypt =
-    Arc<dyn Fn(TcpStream) -> BoxFuture<io::Result<(Box<dyn Connection>, String)>> + Send + Sync>;
+pub type Encrypt = Arc<
+    dyn Fn(Box<dyn Connection>) -> BoxFuture<io::Result<(Box<dyn Connection>, String)>>
+        + Send
+        + Sync,
+>;
 
 /// Another mail server, connecting to deliver mail here.
 pub struct Arrival {
@@ -133,19 +136,24 @@ pub struct Arrival {
 pub enum AppService {
     /// Reading mail over IMAP, on port 993.
     Imap,
+    /// Sending mail over SMTP: on port 465, encrypted from the start, or
+    /// on port 587, encrypted once the app asks (STARTTLS).
+    Submission,
 }
 
 /// A mail app connecting, such as Thunderbird or a phone's own, from the
 /// home network.
 pub struct AppVisit {
     pub service: AppService,
-    /// Encrypted already, since encryption comes first on these ports.
+    /// Encrypted already on ports where encryption comes first.
     pub stream: Box<dyn Connection>,
     /// Where it connects from.
     pub from: SocketAddr,
-    /// The TLS version, such as `TLSv1.3`, or `None` on a developer's own
-    /// unencrypted port.
+    /// The TLS version, such as `TLSv1.3`, once encrypted.
     pub encrypted: Option<String>,
+    /// On port 587, where encryption starts when the app asks, how to
+    /// start it.
+    pub starttls: Option<Encrypt>,
 }
 
 /// How listening for mail apps goes.
@@ -154,6 +162,10 @@ pub struct AppsListening {
     /// The IMAP port, while the server listens on it: 993, unless a
     /// developer chose another.
     pub imap: Option<u16>,
+    /// The ports for sending, while the server listens on them: 465,
+    /// encrypted from the start, and 587, with STARTTLS.
+    pub smtps: Option<u16>,
+    pub submission: Option<u16>,
     /// Why the server can't listen.
     pub problem: Option<String>,
 }

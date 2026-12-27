@@ -27,6 +27,28 @@ pub struct MailServer {
     pub host: String,
 }
 
+/// An SRV record: where a service at a name is, such as a mail app's IMAP
+/// server at `_imaps._tcp.example.com` (RFC 6186).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServiceRecord {
+    pub priority: u16,
+    pub weight: u16,
+    pub port: u16,
+    /// The host, without its final dot.
+    pub target: String,
+}
+
+/// How answering for other names goes (see [`Internet::answer_for`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Answering {
+    /// The names asked for.
+    pub names: Vec<String>,
+    /// Whether the server has their certificate and answers for them.
+    pub ready: bool,
+    /// Why getting the certificate failed, until it works.
+    pub problem: Option<String>,
+}
+
 /// A TLSA record: how a mail server's certificate can be recognized, as
 /// DANE has it (RFC 7672).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +343,37 @@ pub trait Internet: Send + Sync + 'static {
         servers: Vec<MailServer>,
     ) -> BoxFuture<Result<(), RecordsError>>;
 
+    /// The SRV records the DNS host has at `name`.
+    fn service_records(&self, name: &str) -> BoxFuture<Result<Vec<ServiceRecord>, RecordsError>>;
+
+    /// Makes `records` the SRV records at `name`, or with none, takes them
+    /// out. One that's already there stays as it is.
+    fn set_service_records(
+        &self,
+        name: &str,
+        records: Vec<ServiceRecord>,
+    ) -> BoxFuture<Result<(), RecordsError>>;
+
+    /// Points `name` at the server, as its own name points, with a CNAME
+    /// record at the DNS host, or with `false`, takes that record out if it
+    /// points here.
+    fn point_here(&self, name: &str, here: bool) -> BoxFuture<Result<(), RecordsError>>;
+
+    /// Answers HTTPS for `names` too, which [`Self::point_here`] points at
+    /// the server, with a certificate the server gets and renews for them,
+    /// apart from its own. With none, stops. Requests for them reach only
+    /// what they're for: Thunderbird's autoconfig file, at the module's
+    /// `/autoconfig`.
+    fn answer_for(&self, names: Vec<String>);
+
+    /// How that goes.
+    fn answering(&self) -> watch::Receiver<Answering>;
+
+    /// Signs `content` with the server's certificate, as a CMS message
+    /// (RFC 5652) that carries it, such as a configuration profile for
+    /// Apple devices. Fails while the server has no certificate.
+    fn sign(&self, content: Vec<u8>) -> BoxFuture<Result<Vec<u8>, String>>;
+
     /// Listens for mail on port 25 and has the router forward it, handing
     /// each connection to `arrivals`, or with `None`, stops.
     fn receive(&self, arrivals: Option<mpsc::Sender<Arrival>>);
@@ -415,6 +468,32 @@ impl Internet for Offline {
 
     fn set_mail_records(&self, _: &str, _: Vec<MailServer>) -> BoxFuture<Result<(), RecordsError>> {
         Box::pin(async { Err(RecordsError::NotManaged) })
+    }
+
+    fn service_records(&self, _: &str) -> BoxFuture<Result<Vec<ServiceRecord>, RecordsError>> {
+        Box::pin(async { Err(RecordsError::NotManaged) })
+    }
+
+    fn set_service_records(
+        &self,
+        _: &str,
+        _: Vec<ServiceRecord>,
+    ) -> BoxFuture<Result<(), RecordsError>> {
+        Box::pin(async { Err(RecordsError::NotManaged) })
+    }
+
+    fn point_here(&self, _: &str, _: bool) -> BoxFuture<Result<(), RecordsError>> {
+        Box::pin(async { Err(RecordsError::NotManaged) })
+    }
+
+    fn answer_for(&self, _: Vec<String>) {}
+
+    fn answering(&self) -> watch::Receiver<Answering> {
+        watch::channel(Answering::default()).1
+    }
+
+    fn sign(&self, _: Vec<u8>) -> BoxFuture<Result<Vec<u8>, String>> {
+        Box::pin(async { Err("This server has no certificate.".to_owned()) })
     }
 
     fn receive(&self, _: Option<mpsc::Sender<Arrival>>) {}
